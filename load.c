@@ -315,7 +315,9 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 			if ((msk1 & msk) == 0)
 				continue;
 			if (i->op == Oblit0) {
-				r = def(sl1, MASK(sz), b, i, il);
+				l = *il;
+				l.type = LNoLoad;
+				r = def(sl1, MASK(sz), b, i, &l);
 				if (req(r, R))
 					goto Load;
 			}
