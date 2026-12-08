@@ -953,8 +953,10 @@ findloop(Fn *fn, Blk *H, Loop *lp)
 				continue;
 			if (d % sz != 0)
 				return rej(__LINE__);
+#ifndef VEC_FAULT	/* tools/test-vecchk.sh: a vectorizer that forgets this check, for chkloop to catch */
 			if ((d < 0 ? -d : d) / sz < lp->vf)
 				return rej(__LINE__);
+#endif
 		}
 	}
 
@@ -2326,6 +2328,274 @@ no:
 	return 0;
 }
 
+/* ---- the check of the vector loops (nfcxx; docs/vectorize.md, "The check") ----
+ *
+ * After a loop is built, the vector loop is checked on its own, from the instructions just
+ * emitted and not from findloop's tables, after PolCert's validators (arXiv 2612.08368): a
+ * vector loop runs the iterations iv .. iv+VF-1 of the scalar loop one instruction at a time,
+ * all lanes at once, so it is right when no two accesses of one iteration block that conflict
+ * (one stores, and their bytes meet) run in the opposite order to the scalar loop's.
+ *
+ * Each address of the body is evaluated as base + c*iv + k (base a temporary defined outside the
+ * loop, or none). For a counted loop (iv of class w, step VF) and an access of w bytes with
+ * c*VF = w, lane j is element iv+j. Two such accesses X before Y of one base and step meet at
+ * the scalar iterations i (X) and i' (Y) when c*(i - i') = kY - kX; the vector loop runs X(i)
+ * before Y(i'), so the scalar loop must too: with d = (kY - kX)/c, 1 <= d <= VF-1 is a broken
+ * dependence. That is an error (the compilation stops: a wrong program is worse than none).
+ * Anything the check cannot decide (a pointer induction, a strided window, accesses whose bytes
+ * meet without lining up, two steps for one base, a call) leaves the loop unverified: counted,
+ * and named with -R. Accesses that do not move with iv are the vectorizer's own scratch (the iota
+ * buffer) and are skipped. The runtime overlap test between bases is not checked here. */
+
+static int vecchecked, vecunverified;	/* loops checked, and left unverified (for a debugger) */
+
+typedef struct { int ok; Ref base; int64_t c, k; } Aff;
+
+static Ins *
+chkdef(Blk *h, Blk *b, Ref r)
+{
+	Blk *bb[2];
+	uint n, j;
+
+	bb[0] = h;
+	bb[1] = b;
+	for (n=0; n<2; n++)
+		for (j=0; j<bb[n]->nins; j++)
+			if (req(bb[n]->ins[j].to, r))
+				return &bb[n]->ins[j];
+	return 0;
+}
+
+static Aff
+chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
+{
+	Aff a = {0, R, 0, 0}, x, y;
+	Ins *i;
+	Phi *p;
+	int64_t v;
+
+	if (depth > 32)
+		return a;
+	if (req(r, iv)) {
+		a.ok = 1;
+		a.c = 1;
+		return a;
+	}
+	if (conint(fn, r, &v)) {
+		a.ok = 1;
+		a.k = v;
+		return a;
+	}
+	if (rtype(r) != RTmp)
+		return a;
+	for (p=h->phi; p; p=p->link)
+		if (req(p->to, r))
+			return a;	/* another phi of the header: a reduction, not an address */
+	i = chkdef(h, b, r);
+	if (!i) {
+		a.ok = 1;	/* defined outside the loop: a base */
+		a.base = r;
+		return a;
+	}
+	switch (i->op) {
+	case Ocopy:
+	case Oextsw:
+	case Oextuw:
+		return chkaff(fn, h, b, iv, i->arg[0], depth+1);
+	case Oadd:
+	case Osub:
+		x = chkaff(fn, h, b, iv, i->arg[0], depth+1);
+		y = chkaff(fn, h, b, iv, i->arg[1], depth+1);
+		if (!x.ok || !y.ok || !req(y.base, R) || (i->op == Oadd && !req(x.base, R) && !req(y.base, R)))
+			return a;
+		a.ok = 1;
+		a.base = x.base;
+		a.c = i->op == Oadd ? x.c + y.c : x.c - y.c;
+		a.k = i->op == Oadd ? x.k + y.k : x.k - y.k;
+		if (i->op == Oadd && req(x.base, R))
+			a.base = y.base;
+		return a;
+	case Omul:
+	case Oshl:
+		x = chkaff(fn, h, b, iv, i->arg[0], depth+1);
+		y = chkaff(fn, h, b, iv, i->arg[1], depth+1);
+		if (i->op == Omul && x.ok && x.c == 0 && req(x.base, R)) {
+			Aff t = x; x = y; y = t;
+		}
+		if (!x.ok || !y.ok || !req(x.base, R) || !req(y.base, R) || y.c != 0)
+			return a;
+		if (i->op == Oshl) {
+			if (y.k < 0 || y.k > 32)
+				return a;
+			y.k = (int64_t)1 << y.k;
+		}
+		a.ok = 1;
+		a.c = x.c * y.k;
+		a.k = x.k * y.k;
+		return a;
+	default:
+		return a;
+	}
+}
+
+/* the bytes an instruction reads or writes, its address, and whether it stores; 0 if it is not a memory access */
+static int
+chkmem(Ins *i, Ref *adr, int *st)
+{
+	*st = 0;
+	switch (i->op) {
+	case Ovecload: *adr = i->arg[0]; return 16;
+	case Ovecload256: *adr = i->arg[0]; return 32;
+	case Ovecload8: *adr = i->arg[0]; return 8;
+	case Ovecstore: *st = 1; *adr = i->arg[1]; return 16;
+	case Ovecstore256: *st = 1; *adr = i->arg[1]; return 32;
+	case Ovecstore8: *st = 1; *adr = i->arg[1]; return 8;
+	case Oloadsb: case Oloadub: *adr = i->arg[0]; return 1;
+	case Oloadsh: case Oloaduh: *adr = i->arg[0]; return 2;
+	case Oloadsw: case Oloaduw: *adr = i->arg[0]; return 4;
+	case Oload: *adr = i->arg[0]; return KWIDE(i->cls) ? 8 : 4;
+	case Ostoreb: *st = 1; *adr = i->arg[1]; return 1;
+	case Ostoreh: *st = 1; *adr = i->arg[1]; return 2;
+	case Ostorew: case Ostores: *st = 1; *adr = i->arg[1]; return 4;
+	case Ostorel: case Ostored: *st = 1; *adr = i->arg[1]; return 8;
+	}
+	return 0;
+}
+
+static int
+chkfail(Fn *fn, Blk *h, char *why)
+{
+	vecunverified++;
+	if (vecremarks || debug['V'])
+		fprintf(stderr, "vec: %s: check: vector loop at @%u unverified: %s\n", fn->name, h->id, why);
+	return 0;
+}
+
+/* check the vector loop with header h and body b (one block, jumping back to h) */
+static int
+chkloop(Fn *fn, Blk *h, Blk *b)
+{
+	enum { NA = 64 };
+	struct { Aff a; int w, st; } ac[NA];
+	Phi *p;
+	Ins *i;
+	Ref iv, adr;
+	int64_t vf, av, d;
+	int n, x, y, w, st, ptr;
+	uint j;
+
+	iv = R;
+	vf = 0;
+	for (p=h->phi; p; p=p->link)
+		for (j=0; j<p->narg; j++) {
+			if (p->blk[j] != b || rtype(p->arg[j]) != RTmp)
+				continue;
+			i = chkdef(h, b, p->arg[j]);
+			if (i && (i->op == Oadd || i->op == Osub) && req(i->arg[0], p->to) && conint(fn, i->arg[1], &d) && d != 0) {
+				iv = p->to;
+				vf = i->op == Oadd ? d : -d;
+			}
+		}
+	if (req(iv, R))
+		return chkfail(fn, h, "no induction");
+	ptr = fn->tmp[iv.val].cls == Kl;
+	n = 0;
+	for (i=b->ins; i<&b->ins[b->nins]; i++) {
+		if (i->op == Ocall || isarg(i->op) || i->op == Oblit0 || i->op == Oblit1 || (i->op >= Ovecloadst && i->op <= Ovecstorestd))
+			return chkfail(fn, h, "a call, a blit or a strided vector access");
+		if (!(w = chkmem(i, &adr, &st)))
+			continue;
+		if (n == NA)
+			return chkfail(fn, h, "too many accesses");
+		ac[n].a = chkaff(fn, h, b, iv, adr, 0);
+		if (!ac[n].a.ok)
+			return chkfail(fn, h, "an address that is not affine in the induction");
+		ac[n].w = w;
+		ac[n].st = st;
+		if (ac[n].a.c != 0)
+			n++;	/* else the vectorizer's scratch (the iota buffer) */
+	}
+	for (x=0; x<n; x++)
+		for (y=x+1; y<n; y++) {
+			Aff *ax = &ac[x].a, *ay = &ac[y].a;
+			int64_t lo, hi;
+
+			if (!ac[x].st && !ac[y].st)
+				continue;
+			if (!req(ax->base, ay->base))
+				continue;	/* two arrays: the runtime overlap test's business */
+			if (ax->c != ay->c)
+				return chkfail(fn, h, "one base with two steps");
+			lo = ax->k > ay->k ? ax->k : ay->k;
+			hi = ax->k + ac[x].w < ay->k + ac[y].w ? ax->k + ac[x].w : ay->k + ac[y].w;
+			if (ax->k == ay->k && ac[x].w == ac[y].w)
+				continue;	/* the same lanes: iteration by iteration, as the scalar loop */
+			av = vf < 0 ? -vf : vf;
+			if (ptr || ac[x].w != ac[y].w || (ax->c * vf != ac[x].w && ax->c * vf != -ac[x].w)) {
+				/* the lanes are not elements iv .. iv+VF-1 (or the element size is not known, with a pointer
+				 * induction): sure only when the two never meet within one block of iterations */
+				d = ax->k > ay->k ? ax->k - ay->k : ay->k - ax->k;
+				if (lo < hi || d < (ax->c < 0 ? -ax->c : ax->c) * av + ac[x].w)
+					return chkfail(fn, h, "accesses of one base close enough to meet, with lanes that are not known elements");
+				continue;
+			}
+			if ((ay->k - ax->k) % ax->c != 0) {
+				if (lo < hi)
+					return chkfail(fn, h, "accesses of one base that meet without lining up");
+				continue;
+			}
+			/* X(i) and Y(i') meet when i - i' = d; Y(i') comes first in the scalar loop when i' is the earlier
+			 * iteration: i' < i counting up, i' > i counting down */
+			d = (ay->k - ax->k) / ax->c * (vf < 0 ? -1 : 1);
+			if (d >= 1 && d <= av - 1)
+				die("vec: %s: the vector loop at @%u breaks a dependence: an access at offset %lld runs before "
+				    "one at offset %lld, %lld iteration(s) earlier in the scalar loop (vec.c, chkloop)",
+				    fn->name, h->id, (long long)ax->k, (long long)ay->k, (long long)d);
+		}
+	vecchecked++;
+	if (vecremarks || debug['V'])
+		fprintf(stderr, "vec: %s: check: vector loop at @%u verified: %d accesses, step %lld%s\n",
+			fn->name, h->id, n, (long long)vf, ptr ? " bytes (pointer)" : "");
+	return 1;
+}
+
+/* every vector loop of fn: a block with a vector access that is both a successor and the latch of a header */
+static void
+vecchk(Fn *fn)
+{
+	Blk *b, *h;
+	Phi *p;
+	Ref adr;
+	int st;
+	uint j, k;
+
+	for (b=fn->start; b; b=b->link) {
+		for (j=0; j<b->nins; j++)
+			if (chkmem(&b->ins[j], &adr, &st) && (b->ins[j].op >= Ovecload && b->ins[j].op <= Ovecstore))
+				break;
+		if (j == b->nins) {
+			for (j=0; j<b->nins; j++)
+				if (b->ins[j].op == Ovecload256 || b->ins[j].op == Ovecstore256
+				 || b->ins[j].op == Ovecload8 || b->ins[j].op == Ovecstore8)
+					break;
+			if (j == b->nins)
+				continue;
+		}
+		h = b->s1;
+		if (b->jmp.type != Jjmp || !h || (h->s1 != b && h->s2 != b))
+			continue;	/* straight-line vector code (the iota of a preheader) */
+		for (p=h->phi; p; p=p->link) {
+			for (k=0; k<p->narg; k++)
+				if (p->blk[k] == b)
+					break;
+			if (k < p->narg)
+				break;
+		}
+		if (p)
+			chkloop(fn, h, b);
+	}
+}
+
 void
 vec(Fn *fn)
 {
@@ -2384,6 +2654,8 @@ vec(Fn *fn)
 		free(lp.map);
 		free(lp.redof);
 	}
+	if (!rvv)
+		vecchk(fn);
 	/* straight-line code, block by block (SLP; not on rv64 yet) */
 	if (!rvv) {
 		uint seen = vecmut;
