@@ -651,9 +651,6 @@ strengthen(Fn *fn, Blk *h, Blk *P, Blk *L, uint *mark, uint stamp)
 						c2->to = newtmp("ivsr", c2->cls, fn);
 						cto[k2] = c2->to;
 					}
-					for (m2=0; m2<2; m2++)
-						if (req(oadd[j2]->arg[m2], m->to))
-							oadd[j2]->arg[m2] = cto[nch-1];
 				}
 				break;
 			}
@@ -674,6 +671,12 @@ strengthen(Fn *fn, Blk *h, Blk *P, Blk *L, uint *mark, uint stamp)
 	for (u=1; u<nin; u++)
 		if (!req(adbase[u], adbase[0]))
 			return 0;
+	/* nothing below gives up: each use after the loop now reads its copy of the chain (rewritten only here, so a
+	   strengthening that gives up above leaves no use of a copy that is never inserted) */
+	for (j2=0; j2<nout; j2++)
+		for (m2=0; m2<2; m2++)
+			if (req(oadd[j2]->arg[m2], mto))
+				oadd[j2]->arg[m2] = cl[j2][ncl[j2]-1].to;
 	sc = c * c0;
 	if (mode2) {
 		t1 = newtmp("ivsr", Kl, fn);
