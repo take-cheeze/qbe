@@ -54,6 +54,24 @@ is conservative. A base accessed with two element sizes is refused.
 - The bound test is `iv + VF <= n` in w arithmetic: a bound near INT_MAX can overflow it.
 - There is no profitability model and no minimum trip count. The overlap test runs once per loop entry.
 
+## The check
+
+After each loop is built, `chkloop` checks the vector loop from its own instructions, not from the
+tables `findloop` filled (after PolCert's validators, arXiv 2612.08368). Each address of the body is
+evaluated as `base + c*iv + k`. For accesses whose lanes are the elements `iv .. iv+VF-1`, a store X and
+an access Y of one base, X before Y in the body, meet at scalar iterations `i` (X) and `i'` (Y) when
+`c*(i - i') = kY - kX`; the vector loop runs X(i) first, so `1 <= (kY - kX)/c <= VF-1` (the sign flipped
+for a loop counting down) is a dependence the vector loop breaks, and the compilation stops with
+`vec: <fn>: the vector loop at @<id> breaks a dependence`. What the check cannot decide (a pointer
+induction with accesses that come close, a strided window, bytes that meet without lining up, a call) is
+left as it is and named with `-R` (`check: ... unverified: <why>`); a verified loop is named too. The run-time
+overlap test between bases and the SLP vectors are not checked.
+
+`tools/test-vecchk.sh` builds a qbe with `-DVEC_FAULT`, whose `findloop` forgets its distance test, and
+checks that `chkloop` stops each loop with a dependence inside one vector; and that every loop the regular
+build vectorizes in `test/vec-*.ssa` is checked (32 of 33 verified with `-V`, 33 of 34 with `-Y`; the other
+is a stride-2 store).
+
 ## Debugging
 
 `qbe -V -d V file.ssa` prints, for each candidate, either `vec: <fn>: loop at @<id>, <lanes> lanes, <bases> bases`
