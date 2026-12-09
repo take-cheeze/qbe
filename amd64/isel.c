@@ -292,6 +292,10 @@ sel(Ins i, Num *tn, Fn *fn)
 		r0 = i.arg[0];
 		seladdr(&r0, tn, fn);
 		emit(Olockadd, k, R, i.to, r0);
+		/* a symbol with an index register, $sym(%rip, %r, s), is no x86 address: fixarg puts the symbol's
+		 * address in a register first (std::atomic<T> a[N]; a[i].fetch_add(...) under -fPIC) */
+		i1 = curi;
+		fixarg(&i1->arg[1], k, i1, fn);
 		emit(Ocopy, k, i.to, i.arg[1], R);
 		i1 = curi;
 		fixarg(&i1->arg[0], k, i1, fn);
@@ -798,7 +802,8 @@ selcmpxchg(Fn *fn, Blk *b, Ins *i, Num *tn)
 	emit(Ocopy, k, i->to, TMP(RAX), R);
 	emit(Olockcmpxchg, k, R, r1, r0);
 	i1 = curi;
-	fixarg(&i1->arg[0], k, i1, fn);
+	fixarg(&i1->arg[1], k, i1, fn);   /* the memory operand: no $sym(%rip, %r, s) (as for xadd) */
+	fixarg(&i1->arg[0], k, i1, fn);   /* i1 stays the cmpxchg: emit() only writes below curi */
 	emit(Ocopy, k, TMP(RAX), ih->arg[1], R);
 	i1 = curi;
 	fixarg(&i1->arg[0], k, i1, fn);
