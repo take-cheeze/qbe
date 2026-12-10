@@ -446,7 +446,7 @@ lex()
 				break;
 			esc = (*p == '\\' && !esc);
 		}
-		if (p < ie) {
+		if (p < ie && ip > ibuf && ip[-1] == c) {
 			ip--;
 			p++;
 			goto Copy;
@@ -475,7 +475,10 @@ Alpha:
 	/* c is ip[-1]: the name in the buffer, when it ends there */
 	for (h=c, p=ip; p<ie && idch[*p]; p++)
 		h = *p + 17*h;
-	if (p < ie) {
+	/* c may not be ip[-1]: getflt read past it and put back only
+	 * its own character ('s' or 'd' last in a buffer, then a refill)
+	 */
+	if (p < ie && ip > ibuf && ip[-1] == c) {
 		ip--;
 	Copy:
 		i = p - ip;
