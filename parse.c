@@ -157,15 +157,19 @@ static char *kwmap[Ntok] = {
 enum {
 	NPred = 63,
 
-	TMask = 16383, /* for temps hash */
-	BMask = 8191, /* for blocks hash */
+	TMask = 255, /* initial size of the temps hash */
+	BMask = 255, /* initial size of the blocks hash */
 
 	K = 1386979559, /* collision free for the keywords, with ehtype/ehpad/ehunwind/ehnoexcept/ehspec/ehnothrow (nfcxx) */
 	M = 22,
 };
 
 static uchar lexh[1 << (32-M)];
+static uchar idch[256]; /* the characters of a name, after its first */
 static FILE *inf;
+static uchar ibuf[1 << 16]; /* the input, read a buffer at a time */
+static uchar *ip, *ie;
+static int ieof;
 static char *inpath;
 static int thead;
 static struct {
@@ -174,16 +178,37 @@ static struct {
 	float flts;
 	int64_t num;
 	char *str;
+	ulong len;     /* of str */
+	uint32_t hash; /* of str, hash() */
 } tokval;
+static ulong tokcap;
 static int lnum;
 
+/* The temps and blocks of the function, by name: open addressing.
+ * An entry belongs to the function being parsed only if its gen is
+ * hgen, so that a new function starts with empty tables without
+ * clearing them.
+ */
+typedef struct {
+	uint gen;
+	uint32_t hash;
+	int t;
+} THash;
+typedef struct {
+	uint gen;
+	uint32_t hash;
+	Blk *b;
+} BHash;
+static uint hgen;
+
 static Fn *curf;
-static int *tmph;
-static int tmphcap;
+static THash *tmph;
+static uint tmphcap;
 static Phi **plink;
 static Blk *curb;
 static Blk **blink;
-static Blk *blkh[BMask+1];
+static BHash *blkh;
+static uint blkhcap;
 static int nblk;
 static int rcls;
 static uint ntyp;
@@ -220,7 +245,90 @@ lexinit()
 			assert(lexh[h] == Txxx);
 			lexh[h] = i;
 		}
+	for (i=0; i<256; i++)
+		idch[i] = ('a' <= i && i <= 'z') || ('A' <= i && i <= 'Z')
+			|| ('0' <= i && i <= '9') || i == '$' || i == '.' || i == '_';
 	done = 1;
+}
+
+static int
+refill()
+{
+	size_t n;
+
+	if (ieof)
+		return EOF;
+	n = fread(ibuf, 1, sizeof ibuf, inf);
+	if (n == 0) {
+		ieof = 1;
+		return EOF;
+	}
+	ip = ibuf;
+	ie = ibuf + n;
+	return *ip++;
+}
+
+/* getc and ungetc of the input; only the character just read
+ * is ever put back
+ */
+static inline int
+getch()
+{
+	return ip < ie ? *ip++ : refill();
+}
+
+static inline void
+ungetch(int c)
+{
+	if (c != EOF)
+		ip--;
+}
+
+static int
+isdig(int c)
+{
+	return '0' <= c && c <= '9';
+}
+
+static int
+isalph(int c)
+{
+	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
+}
+
+/* a float after s_ or d_, as fscanf's %f and %lf read it */
+static int
+getflt(int dbl)
+{
+	char buf[128], *end;
+	int c, i;
+
+	c = getch();
+	if (c != '_') {
+		ungetch(c);
+		return 0;
+	}
+	do
+		c = getch();
+	while (isspace(c));
+	i = 0;
+	while (isalph(c) || isdig(c) || c == '.'
+	|| ((c == '+' || c == '-')
+	   && (i == 0 || strchr("eEpP", buf[i-1])))) {
+		if (i == sizeof buf - 1)
+			err("invalid floating point constant");
+		buf[i++] = c;
+		c = getch();
+	}
+	ungetch(c);
+	buf[i] = 0;
+	if (dbl)
+		tokval.fltd = strtod(buf, &end);
+	else
+		tokval.flts = strtof(buf, &end);
+	if (i == 0 || *end)
+		err("invalid floating point constant %s", buf);
+	return 1;
 }
 
 static int64_t
@@ -230,32 +338,45 @@ getint()
 	int c, m;
 
 	n = 0;
-	c = fgetc(inf);
+	c = getch();
 	m = (c == '-');
 	if (m) {
-		c = fgetc(inf);
-		if (!isdigit(c))
+		c = getch();
+		if (!isdig(c))
 			err("integer expected");
 	}
 	do {
 		n = 10*n + (c - '0');
-		c = fgetc(inf);
-	} while (isdigit(c));
-	ungetc(c, inf);
+		c = getch();
+	} while (isdig(c));
+	ungetch(c);
 	if (m)
 		n = 1 + ~n;
 	return *(int64_t *)&n;
 }
 
+static void
+tokput(ulong i, int c)
+{
+	if (i+2 > tokcap) {
+		tokcap = 2 * (i+2);
+		vgrow(&tokval.str, tokcap);
+	}
+	tokval.str[i] = c;
+}
+
 static int
 lex()
 {
-	int c, i, esc;
+	int c, esc;
+	uchar *p;
 	int t;
+	ulong i;
+	uint32_t h;
 
 	do
-		c = fgetc(inf);
-	while (isblank(c));
+		c = getch();
+	while (c == ' ' || c == '\t');
 	t = Txxx;
 	tokval.chr = c;
 	switch (c) {
@@ -276,81 +397,133 @@ lex()
 	case '+':
 		return Tplus;
 	case 's':
-		if (fscanf(inf, "_%f", &tokval.flts) != 1)
+		if (!getflt(0))
 			break;
 		return Tflts;
 	case 'd':
-		if (fscanf(inf, "_%lf", &tokval.fltd) != 1)
+		if (!getflt(1))
 			break;
 		return Tfltd;
 	case '%':
 		t = Ttmp;
-		c = fgetc(inf);
+		c = getch();
 		goto Alpha;
 	case '@':
 		t = Tlbl;
-		c = fgetc(inf);
+		c = getch();
 		goto Alpha;
 	case '$':
 		t = Tglo;
-		if ((c = fgetc(inf)) == '"')
+		if ((c = getch()) == '"')
 			goto Quoted;
 		goto Alpha;
 	case ':':
 		t = Ttyp;
-		c = fgetc(inf);
+		c = getch();
 		goto Alpha;
 	case '#':
-		while ((c=fgetc(inf)) != '\n' && c != EOF)
+		while ((c=getch()) != '\n' && c != EOF)
 			;
 		/* fall through */
 	case '\n':
 		lnum++;
 		return Tnl;
 	}
-	if (isdigit(c) || c == '-') {
-		ungetc(c, inf);
+	if (isdig(c) || c == '-') {
+		ungetch(c);
 		tokval.num = getint();
 		return Tint;
 	}
 	if (c == '"') {
 		t = Tstr;
 	Quoted:
-		tokval.str[0] = c;
+		/* c is ip[-1]: the string in the buffer, when it ends there */
+		esc = 0;
+		h = (char)c;
+		for (p=ip; p<ie; p++) {
+			h = (char)*p + 17*h;
+			if (*p == '"' && !esc)
+				break;
+			esc = (*p == '\\' && !esc);
+		}
+		if (p < ie) {
+			ip--;
+			p++;
+			goto Copy;
+		}
+		tokput(0, c);
+		h = (char)c;
 		esc = 0;
 		for (i=1;; i++) {
-			c = fgetc(inf);
+			c = getch();
 			if (c == EOF)
 				err("unterminated string");
-			vgrow(&tokval.str, i+2);
-			tokval.str[i] = c;
+			tokput(i, c);
+			h = (char)c + 17*h;
 			if (c == '"' && !esc) {
 				tokval.str[i+1] = 0;
+				tokval.len = i+1;
+				tokval.hash = h;
 				return t;
 			}
 			esc = (c == '\\' && !esc);
 		}
 	}
 Alpha:
-	if (!isalpha(c) && c != '.' && c != '_')
+	if (!isalph(c) && c != '.' && c != '_')
 		err("invalid character %c (%d)", c, c);
+	/* c is ip[-1]: the name in the buffer, when it ends there */
+	for (h=c, p=ip; p<ie && idch[*p]; p++)
+		h = *p + 17*h;
+	if (p < ie) {
+		ip--;
+	Copy:
+		i = p - ip;
+		if (i+1 > tokcap) {
+			tokcap = 2 * (i+1);
+			vgrow(&tokval.str, tokcap);
+		}
+		memcpy(tokval.str, ip, i);
+		ip = p;
+		tokval.str[i] = 0;
+		tokval.len = i;
+		tokval.hash = h;
+		if (t != Txxx)
+			return t;
+		goto Kw;
+	}
 	i = 0;
+	h = 0;
 	do {
-		vgrow(&tokval.str, i+2);
-		tokval.str[i++] = c;
-		c = fgetc(inf);
-	} while (isalpha(c) || c == '$' || c == '.' || c == '_' || isdigit(c));
+		tokput(i++, c);
+		h = c + 17*h;
+		c = getch();
+	} while (c != EOF && idch[c]);
 	tokval.str[i] = 0;
-	ungetc(c, inf);
+	tokval.len = i;
+	tokval.hash = h;
+	ungetch(c);
 	if (t != Txxx) {
 		return t;
 	}
-	t = lexh[hash(tokval.str)*K >> M];
+Kw:
+	t = lexh[h*K >> M];
 	if (t == Txxx || strcmp(kwmap[t], tokval.str) != 0) {
 		err("unknown keyword %s", tokval.str);
 		return Txxx;
 	}
 	return t;
+}
+
+/* a copy of the token's string */
+static char *
+tokdup(Pool pool)
+{
+	char *s;
+
+	s = (pool == PFn ? alloc : emalloc)(tokval.len + 1);
+	memcpy(s, tokval.str, tokval.len + 1);
+	return s;
 }
 
 static int
@@ -410,29 +583,37 @@ expect(int t)
 static Ref
 tmpref()
 {
-	int t, i;
+	THash *e;
+	uint i, m;
+	uint32_t h;
+	int t;
 
-	if (tmphcap/2 <= curf->ntmp-Tmp0) {
+	if (tmphcap/2 <= (uint)(curf->ntmp-Tmp0)) {
 		free(tmph);
 		tmphcap = tmphcap ? tmphcap*2 : TMask+1;
 		tmph = emalloc(tmphcap * sizeof tmph[0]);
+		m = tmphcap-1;
 		for (t=Tmp0; t<curf->ntmp; t++) {
-			i = hash(curf->tmp[t].name) & (tmphcap-1);
-			for (; tmph[i]; i=(i+1) & (tmphcap-1))
+			h = hash(curf->tmp[t].name);
+			for (i=h&m; tmph[i].gen==hgen; i=(i+1)&m)
 				;
-			tmph[i] = t;
+			tmph[i] = (THash){hgen, h, t};
 		}
 	}
-	i = hash(tokval.str) & (tmphcap-1);
-	for (; tmph[i]; i=(i+1) & (tmphcap-1)) {
-		t = tmph[i];
-		if (strcmp(curf->tmp[t].name, tokval.str) == 0)
-			return TMP(t);
+	m = tmphcap-1;
+	h = tokval.hash;
+	for (i=h&m;; i=(i+1)&m) {
+		e = &tmph[i];
+		if (e->gen != hgen)
+			break;
+		if (e->hash == h
+		&& strcmp(curf->tmp[e->t].name, tokval.str) == 0)
+			return TMP(e->t);
 	}
 	t = curf->ntmp;
-	tmph[i] = t;
+	*e = (THash){hgen, h, t};
 	newtmp(0, Kx, curf);
-	curf->tmp[t].name = strf(PFn, "%s", tokval.str);
+	curf->tmp[t].name = tokdup(PFn);
 	return TMP(t);
 }
 
@@ -603,18 +784,38 @@ parserefl(int arg)
 static Blk *
 findblk()
 {
+	BHash *e, *old;
 	Blk *b;
+	uint i, m, n, cap;
 	uint32_t h;
 
-	h = hash(tokval.str) & BMask;
-	for (b=blkh[h]; b; b=b->dlink)
-		if (strcmp(b->name, tokval.str) == 0)
-			return b;
+	if (blkhcap/2 <= (uint)nblk) {
+		old = blkh;
+		cap = blkhcap;
+		blkhcap = blkhcap ? blkhcap*2 : BMask+1;
+		blkh = emalloc(blkhcap * sizeof blkh[0]);
+		m = blkhcap-1;
+		for (n=0; n<cap; n++)
+			if (old[n].gen == hgen) {
+				for (i=old[n].hash&m; blkh[i].gen==hgen; i=(i+1)&m)
+					;
+				blkh[i] = old[n];
+			}
+		free(old);
+	}
+	m = blkhcap-1;
+	h = tokval.hash;
+	for (i=h&m;; i=(i+1)&m) {
+		e = &blkh[i];
+		if (e->gen != hgen)
+			break;
+		if (e->hash == h && strcmp(e->b->name, tokval.str) == 0)
+			return e->b;
+	}
 	b = newblk();
 	b->id = nblk++;
-	b->name = strf(PFn, "%s", tokval.str);
-	b->dlink = blkh[h];
-	blkh[h] = b;
+	b->name = tokdup(PFn);
+	*e = (BHash){hgen, h, b};
 	return b;
 }
 
@@ -629,7 +830,7 @@ closeblk()
 static PState
 parseline(PState ps)
 {
-	Ref arg[NPred] = {R};
+	Ref arg[NPred];
 	Blk *blk[NPred];
 	Phi *phi;
 	Ref r;
@@ -637,6 +838,7 @@ parseline(PState ps)
 	Con *c;
 	int t, op, i, k, ty;
 
+	arg[0] = arg[1] = arg[2] = R; /* the others are set before use */
 	t = nextnl();
 	if (ps == PLbl && t != Tlbl && t != Trbrace)
 		err("label or } expected");
@@ -688,7 +890,7 @@ parseline(PState ps)
 		}
 		t = next();
 		if (t == Tglo)
-			curf->ehty[i] = strf(PFn, "%s", tokval.str);
+			curf->ehty[i] = tokdup(PFn);
 		else if (t != Tint || tokval.num != 0)
 			err("typeinfo symbol or 0 expected");
 		curf->ehtab = 1;
@@ -1091,16 +1293,29 @@ parsefn(Lnk *lnk)
 	curb = 0;
 	nblk = 0;
 	curi = insb;
+	if (++hgen == 0) {
+		/* the generations wrapped around */
+		if (tmph)
+			memset(tmph, 0, tmphcap * sizeof tmph[0]);
+		if (blkh)
+			memset(blkh, 0, blkhcap * sizeof blkh[0]);
+		hgen = 1;
+	}
 	curf = alloc(sizeof *curf);
-	curf->ntmp = 0;
 	curf->ncon = 2;
-	curf->tmp = vnew(curf->ntmp, sizeof curf->tmp[0], PFn);
+	/* the registers' temps, as newtmp() makes them (vnew zeroes) */
+	curf->tmp = vnew(2*Tmp0, sizeof curf->tmp[0], PFn);
 	curf->con = vnew(curf->ncon, sizeof curf->con[0], PFn);
-	for (i=0; i<Tmp0; ++i)
+	for (i=0; i<Tmp0; ++i) {
 		if (T.fpr0 <= i && i < T.fpr0 + T.nfpr)
-			newtmp(0, Kd, curf);
+			curf->tmp[i].cls = Kd;
 		else
-			newtmp(0, Kptr, curf);
+			curf->tmp[i].cls = Kptr;
+		curf->tmp[i].slot = -1;
+		curf->tmp[i].nuse = +1;
+		curf->tmp[i].ndef = +1;
+	}
+	curf->ntmp = Tmp0;
 	curf->con[0].type = CBits;
 	curf->con[0].bits.i = 0xdeaddead;  /* UNDEF */
 	curf->con[1].type = CBits;
@@ -1114,7 +1329,7 @@ parsefn(Lnk *lnk)
 		rcls = K0;
 	if (next() != Tglo)
 		err("function name expected");
-	curf->name = strf(PFn, "%s", tokval.str);
+	curf->name = tokdup(PFn);
 	curf->vararg = parserefl(0);
 	if (nextnl() != Tlbrace)
 		err("function body must start with {");
@@ -1132,7 +1347,7 @@ parsefn(Lnk *lnk)
 	curf->rpo = vnew(nblk, sizeof curf->rpo[0], PFn);
 	curf->eh_lp = 0;
 	for (b=curf->start; b; b=b->link) {
-		b->dlink = 0; /* was trashed by findblk() */
+		b->dlink = 0; /* as newblk() made it */
 		if (strcmp(b->name, "eh.lp") == 0) {
 			if (curf->eh_lp)
 				err("multiple landing pads in @%s", curf->name);
@@ -1180,9 +1395,6 @@ parsefn(Lnk *lnk)
 			if (b->tab[n]->ehpad)
 				err("@%s jumps to a landing pad", b->name);
 	}
-	for (i=0; i<BMask+1; ++i)
-		blkh[i] = 0;
-	memset(tmph, 0, tmphcap * sizeof tmph[0]);
 	typecheck(curf);
 	return curf;
 }
@@ -1273,7 +1485,7 @@ parsetyp()
 	ty->size = 0;
 	if (nextnl() != Ttyp ||  nextnl() != Teq)
 		err("type name and then = expected");
-	ty->name = strf(PHeap, "%s", tokval.str);
+	ty->name = tokdup(PHeap);
 	t = nextnl();
 	if (t == Talign) {
 		if (nextnl() != Tint)
@@ -1317,7 +1529,7 @@ parsedatref(Dat *d)
 	int t;
 
 	d->isref = 1;
-	d->u.ref.name = strf(PFn, "%s", tokval.str);
+	d->u.ref.name = tokdup(PFn);
 	d->u.ref.off = 0;
 	t = peek();
 	if (t == Tplus) {
@@ -1332,7 +1544,7 @@ static void
 parsedatstr(Dat *d)
 {
 	d->isstr = 1;
-	d->u.str = strf(PFn, "%s", tokval.str);
+	d->u.str = tokdup(PFn);
 }
 
 static void
@@ -1344,7 +1556,7 @@ parsedat(void cb(Dat *), Lnk *lnk)
 
 	if (nextnl() != Tglo || nextnl() != Teq)
 		err("data name, then = expected");
-	name = strf(PFn, "%s", tokval.str);
+	name = tokdup(PFn);
 	t = nextnl();
 	lnk->align = 8;
 	if (t == Talign) {
@@ -1428,10 +1640,10 @@ parselnk(Lnk *lnk)
 				err("only one section allowed");
 			if (next() != Tstr)
 				err("section \"name\" expected");
-			lnk->sec = strf(PFn, "%s", tokval.str);
+			lnk->sec = tokdup(PFn);
 			if (peek() == Tstr) {
 				next();
-				lnk->secf = strf(PFn, "%s", tokval.str);
+				lnk->secf = tokdup(PFn);
 			}
 			break;
 		default:
@@ -1451,12 +1663,15 @@ parse(FILE *f, char *path, void dbgfile(char *), void data(Dat *), void func(Fn 
 
 	lexinit();
 	inf = f;
+	ip = ie = ibuf;
+	ieof = 0;
 	inpath = path;
 	lnum = 1;
 	thead = Txxx;
 	ntyp = 0;
 	typ = vnew(0, sizeof typ[0], PHeap);
 	tokval.str = vnew(128, 1, PHeap);
+	tokcap = 128;
 	for (;;) {
 		lnk = (Lnk){0};
 		switch (parselnk(&lnk)) {
