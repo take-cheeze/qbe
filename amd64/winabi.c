@@ -579,6 +579,14 @@ static void lower_args_for_block(Fn* func,
           lower_vaarg(func, instr);
           --instr;
           break;
+        case Oehptr:
+        case Oehsel:
+          // a landing pad's exception and selector: %rax and %rdx, as __gxx_personality_seh0 installs them (nfcxx)
+          if (!block->ehpad)
+            err("%s outside a landing pad", optab[instr->op].name);
+          emit(Ocopy, Kl, instr->to, TMP(instr->op == Oehptr ? RAX : RDX), R);
+          --instr;
+          break;
         case Oarg:
         case Oargc:
           die("unreachable");

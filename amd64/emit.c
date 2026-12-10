@@ -9,6 +9,7 @@ struct E {
 	int fp;
 	uint64_t fsz;
 	int nclob;
+	uint64_t sav;	/* amd64_win: the callee-saved registers' area just below %rbp, which the slots are below */
 	int tail;	/* the call is emitted as a jump (a tail call, sysv.c tailcallok) */
 };
 
@@ -256,11 +257,11 @@ slot(Ref r, E *e)
 		return 4*s + e->nclob*8;
 	else if (e->fn->vararg) {
 		if (T.windows)
-			return -4 * (e->fn->slot - s);
+			return -4 * (e->fn->slot - s) - (int)e->sav;
 		else
 			return -176 + -4 * (e->fn->slot - s);
 	} else
-		return -4 * (e->fn->slot - s);
+		return -4 * (e->fn->slot - s) - (int)e->sav;
 }
 
 static void
@@ -358,21 +359,27 @@ emitjtab(Blk *b, uint id0, E *e)
 	fprintf(f, "\tjmp *(%%%s)\n", regtoa(r, SLong));
 }
 
-/* the tables, after the function (their section is restored to .text) */
+/* the tables, after the function (their section is restored to .text). Windows x64 (intext): in the function's own
+ * section, after its code, so that a function in a COMDAT section (scripts/pathb-ssa-build, win_comdat!) keeps its tables
+ * and drops them with itself; the quads are absolute, which the PE linker relocates (base relocations). */
 static void
-emitjtabs(Fn *fn, uint id0, E *e)
+emitjtabs(Fn *fn, uint id0, E *e, int intext)
 {
 	Blk *b;
 	uint n;
 
 	for (b=fn->start; b; b=b->link)
 		if (b->jmp.type == Jjtab) {
-			fprintf(e->f, "\t.section .data.rel.ro,\"aw\"\n\t.p2align 3\n");
+			if (intext)
+				fputs("\t.p2align 3\n", e->f);
+			else
+				fprintf(e->f, "\t.section .data.rel.ro,\"aw\"\n\t.p2align 3\n");
 			fprintf(e->f, "%sjtp%d:\n\t.quad %sjt%d\n", T.asloc, id0+b->id, T.asloc, id0+b->id);
 			fprintf(e->f, "%sjt%d:\n", T.asloc, id0+b->id);
 			for (n=0; n<b->ntab; n++)
 				fprintf(e->f, "\t.quad %sbb%d\n", T.asloc, id0+b->tab[n]->id);
-			fputs("\t.text\n", e->f);
+			if (!intext)
+				fputs("\t.text\n", e->f);
 		}
 }
 
@@ -1103,31 +1110,56 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 		fputs("\t.cfi_endproc\n", f);
 	if (!T.apple)
 		elf_emitfnfin(fn->name, f);
-	emitjtabs(fn, id0 - fn->nblk, e);
+	emitjtabs(fn, id0 - fn->nblk, e, 0);
 	ehfnend(fn, f);
 }
 
 static void
 winabi_framesz(E *e)
 {
-	uint64_t i, o, f;
+	uint64_t f;
 
-	/* specific to NAlign == 3 */
-	o = 0;
-	if (!e->fn->leaf) {
-		for (i=0, o=0; i<NCLR_WIN; i++)
-			o ^= e->fn->reg >> amd64_winabi_rclob[i];
-		o &= 1;
-	}
+	/* specific to NAlign == 3. The callee-saved registers are not pushed (amd64_winabi_emitfn): the slots' size, a
+	   multiple of 16, keeps %rsp aligned below %rbp, and a leaf with %rsp as its frame keeps the return address's parity */
 	f = e->fn->slot;
 	f = (f + 3) & -4;
 	if (f > 0
 	&& e->fp == RSP
 	&& e->fn->salign == 4)
 		f += 2;
-	e->fsz = 4*f + 8*o;
+	e->fsz = 4*f;
+	if (e->fp == RSP && e->fsz % 16 == 0 && e->fsz)
+		e->fsz += 8;
 }
 
+/* A float or vector instruction: the emitter may use %xmm15 as a scratch register (emitins), which Windows x64 has the
+   callee save, as %xmm6 to %xmm14 */
+static int
+winusesxmm(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (KBASE(i->cls) == 1)
+				return 1;
+	return 0;
+}
+
+/*
+ * Windows x64 (nfcxx). The callee-saved registers (amd64_winabi_rclob, and %xmm6 to %xmm15) are stored with moves just below
+ * the saved %rbp, the slots below them; nothing is pushed after %rbp. A function that makes calls has SEH unwind data
+ * (.seh_proc ... .seh_endproc, as MinGW-w64's gcc writes), so a C++ exception thrown by libstdc++ (SEH, through
+ * __gxx_personality_seh0) unwinds through it. %rsp moves around the calls (their shadow space and stack arguments), so the
+ * data names %rbp as the frame register. Its prologue is described as
+ *
+ *   pushq %rbp; [subq $240, %rsp]; [leaq 240(%rsp), %rbp]; movq %reg, -8k(%rbp); movaps %xmmN, -o(%rbp)
+ *
+ * which unwinds the same as what runs (pushq %rbp; movq %rsp, %rbp; subq $size, %rsp; the moves): the unwinder sets %rsp
+ * to %rbp - 240, reads the saved registers from there (savereg and savexmm are offsets from that base), adds 240 back
+ * and pops %rbp. The saved registers are within 240 bytes of %rbp: 7 general ones and 10 xmm ones, 216 bytes.
+ */
 void
 amd64_winabi_emitfn(Fn *fn, FILE *f)
 {
@@ -1138,12 +1170,30 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 	};
 	static int id0;
 	Blk *b, *s;
-	Ins *i, itmp;
-	int *r, c, n, lbl;
+	Ins *i;
+	int *r, c, n, lbl, unw, xmm[10], nxmm, x;
+	uint64_t gsz, o;
+	char *pfx;
 	E *e;
 
 	e = &(E){.f = f, .fn = fn};
+	unw = !fn->leaf && !nounwind;
+	nxmm = 0;
+	for (x=XMM6; x<=XMM14; x++)
+		if (fn->reg & BIT(x))
+			xmm[nxmm++] = x - XMM0;
+	if (winusesxmm(fn))
+		xmm[nxmm++] = 15;
+	gsz = 0;
+	for (r=amd64_winabi_rclob; r<&amd64_winabi_rclob[NCLR_WIN]; r++)
+		if (fn->reg & BIT(*r))
+			gsz += 8;
+	e->sav = ((gsz + 15) & -16) + 16 * nxmm;
 	emitfnlnk(fn->name, &fn->lnk, f);
+	pfx = fn->name[0] == '"' ? "" : T.assym;
+	if (unw)
+		fprintf(f, "\t.seh_proc %s%s\n", pfx, fn->name);
+	ehfnbegin(fn, f);
 	fputs("\tendbr64\n", f);
 	if (fn->vararg) {
 		fprintf(f, "\tmovq %%rcx, 0x8(%%rsp)\n");
@@ -1151,42 +1201,67 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		fprintf(f, "\tmovq %%r8, 0x18(%%rsp)\n");
 		fprintf(f, "\tmovq %%r9, 0x20(%%rsp)\n");
 	}
-	if (!fn->leaf || fn->vararg || fn->dynalloc) {
+	if (!fn->leaf || fn->vararg || fn->dynalloc || e->sav) {
 		e->fp = RBP;
-		fputs("\tpushq %rbp\n\tmovq %rsp, %rbp\n", f);
+		fputs("\tpushq %rbp\n", f);
+		if (unw)
+			fputs("\t.seh_pushreg %rbp\n", f);
+		fputs("\tmovq %rsp, %rbp\n", f);
 	} else
 		e->fp = RSP;
 	winabi_framesz(e);
-	if (e->fsz)
-		fprintf(f, "\tsubq $%"PRIu64", %%rsp\n", e->fsz);
+	if (e->fsz + e->sav)
+		fprintf(f, "\tsubq $%"PRIu64", %%rsp\n", e->fsz + e->sav);
+	if (unw)
+		fputs("\t.seh_stackalloc 240\n\t.seh_setframe %rbp, 240\n", f);
+	o = 0;
 	for (r=amd64_winabi_rclob; r<&amd64_winabi_rclob[NCLR_WIN]; r++)
 		if (fn->reg & BIT(*r)) {
-			itmp.arg[0] = TMP(*r);
-			emitf("pushq %L0", &itmp, e);
-			e->nclob++;
+			o += 8;
+			fprintf(f, "\tmovq %%%s, -%"PRIu64"(%%rbp)\n", rname[*r][0], o);
+			if (unw)
+				fprintf(f, "\t.seh_savereg %%%s, %"PRIu64"\n", rname[*r][0], 240 - o);
 		}
+	o = (o + 15) & -16;
+	for (n=0; n<nxmm; n++) {
+		o += 16;
+		fprintf(f, "\tmovaps %%xmm%d, -%"PRIu64"(%%rbp)\n", xmm[n], o);
+		if (unw)
+			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xmm[n], 240 - o);
+	}
+	if (unw)
+		fputs("\t.seh_endprologue\n", f);
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
+		/* the unwinder enters a pad with the %rsp of the unwound call, which may still hold its outgoing area */
+		if (ehlpbegin(fn, b, f) && e->fp == RBP && !fn->dynalloc)
+			fprintf(f, "\tleaq -%"PRIu64"(%%rbp), %%rsp\n", e->fsz + e->sav);
 		if (lbl || b->npred > 1)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
-		for (i=b->ins; i!=&b->ins[b->nins]; i++)
+		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
+			if (i->op == Ocall)
+				ehcsbegin(fn, b, i, f);
 			emitins(*i, e);
+			if (i->op == Ocall)
+				ehcsend(fn, b, i, f);
+		}
 		lbl = 1;
 		switch (b->jmp.type) {
 		case Jhlt:
 			fprintf(f, "\tud2\n");
 			break;
 		case Jret0:
-			if (fn->dynalloc)
-				fprintf(f,
-					"\tmovq %%rbp, %%rsp\n"
-					"\tsubq $%"PRIu64", %%rsp\n",
-					e->fsz + e->nclob * 8);
-			for (r=&amd64_winabi_rclob[NCLR_WIN]; r>amd64_winabi_rclob;)
-				if (fn->reg & BIT(*--r)) {
-					itmp.arg[0] = TMP(*r);
-					emitf("popq %L0", &itmp, e);
+			o = 0;
+			for (r=amd64_winabi_rclob; r<&amd64_winabi_rclob[NCLR_WIN]; r++)
+				if (fn->reg & BIT(*r)) {
+					o += 8;
+					fprintf(f, "\tmovq -%"PRIu64"(%%rbp), %%%s\n", o, rname[*r][0]);
 				}
+			o = (o + 15) & -16;
+			for (n=0; n<nxmm; n++) {
+				o += 16;
+				fprintf(f, "\tmovaps -%"PRIu64"(%%rbp), %%xmm%d\n", o, xmm[n]);
+			}
 			if (e->fp == RBP)
 				fputs("\tleave\n", f);
 			else if (e->fsz)
@@ -1206,7 +1281,8 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 				lbl = 0;
 			break;
 		case Jjtab:
-			die("jtab: not on the amd64_win target");
+			emitjtab(b, id0, e);
+			break;
 		default:
 			c = b->jmp.type - Jjf;
 			if (0 <= c && c <= NCmp) {
@@ -1225,4 +1301,11 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		}
 	}
 	id0 += fn->nblk;
+	/* a call as the last instruction would leave the return address outside the function's range */
+	if (unw)
+		fputs("\tnop\n", f);
+	emitjtabs(fn, id0 - fn->nblk, e, 1);
+	ehfnend(fn, f);
+	if (unw)
+		fputs("\t.seh_endproc\n", f);
 }

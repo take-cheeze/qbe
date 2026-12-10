@@ -102,6 +102,12 @@ ehfnbegin(Fn *fn, FILE *f)
 	nehcsv = 0;
 	ehcsbrk = 0;
 	ehtabon = !fn->eh_lp;
+	/* Windows x64 (nfcxx): SEH unwind data (amd64_winabi_emitfn), and the LSDA in the function's .seh_handlerdata with
+	   libstdc++'s __gxx_personality_seh0 (gcc's __gcc_personality_seh0 for cleanups only), as MinGW-w64's gcc writes it */
+	if (T.windows) {
+		fprintf(f, "%sEHfs%u:\n", T.asloc, ehcur);
+		return;
+	}
 	/* the personality: a DW.ref indirection (ELF), or the symbol itself, whose GOT entry the assembler makes (Mach-O,
 	   as clang's output does) */
 	if (T.apple)
@@ -241,8 +247,8 @@ ehdwref(char *name, FILE *f)
 	static uint ndone;
 	uint k;
 
-	if (T.apple)
-		return;   /* Mach-O names the symbols and their GOT entries itself (ehtabend, ehfnbegin) */
+	if (T.apple || T.windows)
+		return;   /* Mach-O names the symbols and their GOT entries itself (ehtabend, ehfnbegin); PE: ehtabend's cells */
 	for (k=0; k<ndone; k++)
 		if (strcmp(done[k], name) == 0)
 			return;
@@ -287,8 +293,11 @@ ehtabend(Fn *fn, FILE *f)
 	for (k=0; k<fn->nehpad; k++)
 		anyspec |= fn->ehpads[k]->nehspecs != 0;
 	types = fn->nehty > 1 || anyspec;
-	fputs(T.apple ? "\t.section __TEXT,__gcc_except_tab\n"
-	                : "\t.section .gcc_except_table,\"a\",@progbits\n", f);
+	if (T.windows)
+		fputs("\t.seh_handler __gxx_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n", f);
+	else
+		fputs(T.apple ? "\t.section __TEXT,__gcc_except_tab\n"
+		                : "\t.section .gcc_except_table,\"a\",@progbits\n", f);
 	/* Mach-O: a non-local symbol at the table's start, as clang's GCC_except_tableN. Without it the assembler resolves
 	   the LSDA pointers of a later function in the object wrongly (into the previous table, 24 bytes early). */
 	if (T.apple)
@@ -370,6 +379,8 @@ ehtabend(Fn *fn, FILE *f)
 			else if (T.apple)   /* the typeinfo's GOT entry, relative to the entry (as clang's) */
 				fprintf(f, "%sEHTY%u_%u:\n\t.long %s%s@GOT-%sEHTY%u_%u\n",
 					L, ehcur, t, T.assym, fn->ehty[t], L, ehcur, t);
+			else if (T.windows)   /* a cell of the function's own in .data, after the table (gcc's .LDFCM) */
+				fprintf(f, "\t.long %sEHTC%u_%u-.\n", L, ehcur, t);
 			else
 				fprintf(f, "\t.long DW.ref.%s-.\n", fn->ehty[t]);
 		fprintf(f, "%sEHTT%u:\n", L, ehcur);
@@ -390,6 +401,13 @@ ehtabend(Fn *fn, FILE *f)
 		}
 	}
 	fputs("\t.text\n", f);
+	if (T.windows && types) {
+		for (t=1; t<fn->nehty; t++)
+			if (fn->ehty[t])
+				fprintf(f, "\t.data\n\t.p2align 3\n%sEHTC%u_%u:\n\t.quad %s%s\n",
+					L, ehcur, t, fn->ehty[t][0] == '"' ? "" : T.assym, fn->ehty[t]);
+		fputs("\t.text\n", f);
+	}
 	ehdwref("__gxx_personality_v0", f);
 	for (t=1; t<fn->nehty; t++)
 		if (fn->ehty[t])
@@ -409,8 +427,11 @@ ehfnend(Fn *fn, FILE *f)
 	}
 	if (!fn->eh_lp)
 		return;
+	if (T.windows)
+		fputs("\t.seh_handler __gcc_personality_seh0, @unwind, @except\n\t.seh_handlerdata\n", f);
+	else
+		fputs("\t.section .gcc_except_table,\"a\",@progbits\n", f);
 	fprintf(f,
-		"\t.section .gcc_except_table,\"a\",@progbits\n"
 		"\t.p2align 2\n"
 		"%sEHL%u:\n"
 		"\t.byte 0xff\n"          /* no LPStart: the pads are offsets from the function */
@@ -418,7 +439,7 @@ ehfnend(Fn *fn, FILE *f)
 		"\t.byte 0x01\n"          /* call sites: uleb128 */
 		"\t.uleb128 %sEHCTe%u-%sEHCTb%u\n"
 		"%sEHCTb%u:\n",
-		T.asloc, ehcur, T.asloc, ehcur, T.asloc, ehcur
+		T.asloc, ehcur, T.asloc, ehcur, T.asloc, ehcur, T.asloc, ehcur
 	);
 	for (k=0; k<nehcsv; k++) {
 		c = ehcsv[k];
@@ -431,7 +452,7 @@ ehfnend(Fn *fn, FILE *f)
 		);
 	}
 	fprintf(f, "%sEHCTe%u:\n\t.text\n", T.asloc, ehcur);
-	if (persdef)
+	if (persdef || T.windows)
 		return;
 	persdef = 1;
 	fputs(
@@ -482,8 +503,8 @@ emitdat(Dat *d, FILE *f)
 			emitlnk(d->name, d->lnk, SecBss, f);
 			fprintf(f, "\t.fill %"PRId64",1,0\n", zero);
 		}
-		/* ELF symbol type and size, as gcc writes them for an object (nfcxx: the Linux kernel's build compares them) */
-		if (!d->lnk->common && !T.apple) {
+		/* ELF symbol type and size, as gcc writes them for an object (nfcxx: the Linux kernel's build compares them) */ /* not PE/COFF */
+		if (!d->lnk->common && !T.apple && !T.windows) {
 			p = d->name[0] == '"' ? "" : T.assym;
 			fprintf(f, ".type %s%s, @object\n", p, d->name);
 			if (zero != -1)
