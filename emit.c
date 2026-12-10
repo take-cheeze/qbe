@@ -118,16 +118,19 @@ ehfnbegin(Fn *fn, FILE *f)
 	);
 }
 
-void
+int
 ehlpbegin(Fn *fn, Blk *b, FILE *f)
 {
 	if (ehtabon) {
-		if (b->ehpad)
-			fprintf(f, "%sEHp%u_%u:\n", T.asloc, ehcur, b->id);
-		return;
+		if (!b->ehpad)
+			return 0;
+		fprintf(f, "%sEHp%u_%u:\n", T.asloc, ehcur, b->id);
+		return 1;
 	}
-	if (b == fn->eh_lp)
-		fprintf(f, "%sEHlp%u:\n", T.asloc, ehcur);
+	if (b != fn->eh_lp)
+		return 0;
+	fprintf(f, "%sEHlp%u:\n", T.asloc, ehcur);
+	return 1;
 }
 
 /* the landing pad of a call of b (exception tables), or -1 when the call has no call site entry */

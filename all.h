@@ -702,7 +702,7 @@ void emitdbgfile(char *, FILE *);
 void emitdbgloc(uint, uint, FILE *);
 int stashbits(bits, int);
 void ehfnbegin(Fn *, FILE *);
-void ehlpbegin(Fn *, Blk *, FILE *);
+int ehlpbegin(Fn *, Blk *, FILE *);
 void ehcsbegin(Fn *, Blk *, Ins *, FILE *);
 void ehcsend(Fn *, Blk *, Ins *, FILE *);
 void ehfnend(Fn *, FILE *);

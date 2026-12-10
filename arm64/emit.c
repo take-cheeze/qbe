@@ -794,7 +794,10 @@ arm64_emitfn(Fn *fn, FILE *out)
 		}
 
 	for (lbl=0, b=e->fn->start; b; b=b->link) {
-		ehlpbegin(e->fn, b, e->f);
+		/* The unwinder enters a pad with the stack pointer of the unwound call, which may still hold the call's
+		   outgoing stack arguments; the epilogue's ldp needs sp at the frame (x29). With alloca the epilogue does this. */
+		if (ehlpbegin(e->fn, b, e->f) && !e->fn->dynalloc)
+			fputs("\tmov\tsp, x29\n", e->f);
 		if (lbl || b->npred > 1)
 			fprintf(e->f, "%s%d:\n", T.asloc, id0+b->id);
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {

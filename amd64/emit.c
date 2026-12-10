@@ -1008,7 +1008,11 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 		}
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
-		ehlpbegin(fn, b, f);
+		/* The unwinder enters a pad with the stack pointer of the unwound call, which still holds the call's outgoing
+		   stack arguments: put it back where the frame and the pushed callee-saved registers end, so the epilogue's
+		   pops read them (the pad has the rbp frame: a function with calls). With alloca the epilogue does this. */
+		if (ehlpbegin(fn, b, f) && e->fp == RBP && !fn->dynalloc)
+			fprintf(f, "\tleaq -%"PRIu64"(%%rbp), %%rsp\n", e->fsz + e->nclob * 8);
 		if (lbl || b->npred > 1) {
 			for (p=0; p<b->npred; p++)
 				if (b->pred[p]->id >= b->id)
