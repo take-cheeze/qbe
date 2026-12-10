@@ -73,26 +73,90 @@ emalloc(size_t n)
 	return p;
 }
 
-void *
-alloc(size_t n)
+/* The PFn pool. A small block is carved from a chunk (an arena);
+ * freeall() keeps some chunks for the next function, which zeroes
+ * the part used before when it takes one. A block above ABig bytes
+ * has an allocation of its own, which freeall() frees. Both are
+ * zeroed, as emalloc's are.
+ */
+typedef struct Chunk Chunk;
+struct Chunk {
+	Chunk *next;
+	size_t used;
+	union {
+		long long ll;
+		long double ld;
+		void *ptr;
+	} mem[];
+};
+
+enum {
+	CSize = 1 << 17, /* bytes of a chunk's mem */
+	ABig = CSize / 4,
+	NSpare = 16, /* chunks kept by freeall() */
+};
+
+static Chunk *chunk; /* in use, the current one first */
+static Chunk *spare; /* zero after their used bytes */
+static int nspare;
+
+/* n bytes, zeroed from keep on: the caller fills the first keep */
+static void *
+bigalloc(size_t n, size_t keep, Pool pl)
 {
 	void **pp;
+	char *p;
 
-	if (n == 0)
-		return 0;
+	p = malloc(n);
+	if (!p)
+		die("emalloc, out of memory");
+	memset(p + keep, 0, n - keep);
+	if (pl == PHeap)
+		return p;
 	if (nptr >= NPtr) {
 		pp = emalloc(NPtr * sizeof(void *));
 		pp[0] = pool;
 		pool = pp;
 		nptr = 1;
 	}
-	return pool[nptr++] = emalloc(n);
+	return pool[nptr++] = p;
+}
+
+void *
+alloc(size_t n)
+{
+	Chunk *c;
+	char *p;
+
+	if (n == 0)
+		return 0;
+	if (n > ABig)
+		return bigalloc(n, 0, PFn);
+	n = (n + sizeof chunk->mem[0] - 1) / sizeof chunk->mem[0];
+	n *= sizeof chunk->mem[0];
+	c = chunk;
+	if (!c || c->used + n > CSize) {
+		c = spare;
+		if (c) {
+			spare = c->next;
+			nspare--;
+			memset(c->mem, 0, c->used);
+			c->used = 0;
+		} else
+			c = emalloc(sizeof *c + CSize);
+		c->next = chunk;
+		chunk = c;
+	}
+	p = (char *)c->mem + c->used;
+	c->used += n;
+	return p;
 }
 
 void
 freeall()
 {
 	void **pp;
+	Chunk *c;
 
 	for (;;) {
 		for (pp = &pool[1]; pp < &pool[nptr]; pp++)
@@ -105,24 +169,43 @@ freeall()
 		nptr = NPtr;
 	}
 	nptr = 1;
+	while ((c = chunk)) {
+		chunk = c->next;
+		if (nspare < NSpare) {
+			c->next = spare;
+			spare = c;
+			nspare++;
+		} else
+			free(c);
+	}
 }
 
-void *
-vnew(ulong len, size_t esz, Pool pool)
+/* keep: bytes of the vector the caller fills, not zeroed */
+static void *
+vnew_(ulong len, size_t esz, Pool pool, size_t keep)
 {
-	void *(*f)(size_t);
 	ulong cap;
+	size_t n;
 	Vec *v;
 
 	for (cap=VMin; cap<len; cap*=2)
 		;
-	f = pool == PHeap ? emalloc : alloc;
-	v = f(cap * esz + sizeof(Vec));
+	n = cap * esz + sizeof(Vec);
+	if (pool == PFn && n <= ABig)
+		v = alloc(n);
+	else
+		v = bigalloc(n, sizeof(Vec) + keep, pool);
 	v->mag = VMag;
 	v->cap = cap;
 	v->esz = esz;
 	v->pool = pool;
 	return v + 1;
+}
+
+void *
+vnew(ulong len, size_t esz, Pool pool)
+{
+	return vnew_(len, esz, pool, 0);
 }
 
 void
@@ -148,7 +231,7 @@ vgrow(void *vp, ulong len)
 	assert(v+1 && v->mag == VMag);
 	if (v->cap >= len)
 		return;
-	v1 = vnew(len, v->esz, v->pool);
+	v1 = vnew_(len, v->esz, v->pool, v->cap * v->esz);
 	memcpy(v1, v+1, v->cap * v->esz);
 	vfree(v+1);
 	*(Vec **)vp = v1;
