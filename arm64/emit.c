@@ -717,7 +717,7 @@ arm64_emitfn(Fn *fn, FILE *out)
 	uint64_t o;
 	int64_t sv;
 	Blk *b, *t;
-	Ins *i;
+	Ins *i, ld;
 	E *e;
 
 	e = &(E){.f = out, .fn = fn};
@@ -781,6 +781,9 @@ arm64_emitfn(Fn *fn, FILE *out)
 	s = (e->frame - e->padding) / 4;
 	for (r=arm64_rclob; *r>=0; r++)
 		if (e->fn->reg & BIT(*r)) {
+			/* a q register needs a 16-aligned slot: after an odd number of x registers, the pad framelayout keeps */
+			if (*r >= V0 && (e->padding + 4*s) % 16)
+				s -= 2;
 			s -= *r >= V0 ? 4 : 2;
 			i = &(Ins){.arg = {TMP(*r), SLOT(s)}};
 			i->op = *r >= V0 ? Ovecstore : Ostorel;
@@ -819,12 +822,15 @@ arm64_emitfn(Fn *fn, FILE *out)
 			s = (e->frame - e->padding) / 4;
 			for (r=arm64_rclob; *r>=0; r++)
 				if (e->fn->reg & BIT(*r)) {
+					if (*r >= V0 && (e->padding + 4*s) % 16)
+						s -= 2;
 					s -= *r >= V0 ? 4 : 2;
+					/* a compound literal in a branch dies with the branch: emitins needs it after */
 					if (*r >= V0)
-						i = &(Ins){Ovecload, 0, TMP(*r), {SLOT(s)}};
+						ld = (Ins){Ovecload, 0, TMP(*r), {SLOT(s)}};
 					else
-						i = &(Ins){Oload, Kl, TMP(*r), {SLOT(s)}};
-					emitins(i, e);
+						ld = (Ins){Oload, Kl, TMP(*r), {SLOT(s)}};
+					emitins(&ld, e);
 				}
 			if (e->fn->dynalloc)
 				fputs("\tmov sp, x29\n", e->f);
