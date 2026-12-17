@@ -556,6 +556,15 @@ emitins(Ins i, E *e)
 		    && (isreg(i.to) || rtype(i.to) == RSlot)
 		    && (isreg(i.arg[0]) || rtype(i.arg[0]) == RSlot));
 
+	/* cvtsi2ss/sd, cvtss2sd and cvtsd2ss write only the low lane of the destination and read the rest of it, so they
+	 * wait for whatever wrote that register last: in a loop, for the previous iteration's result. A zeroing idiom
+	 * (xorps r, r; it leaves the flags alone and is recognized by the renamer, no uop) breaks that false dependence.
+	 * Not when the destination is also the source (cvtss2sd %xmm0, %xmm0): that dependence is a true one. */
+	if (isreg(i.to) && KBASE(i.cls) == 1
+	&& (i.op == Oswtof || i.op == Osltof
+	    || ((i.op == Oexts || i.op == Otruncd) && !req(i.to, i.arg[0]))))
+		emitf("xorps %=, %=", &i, e);
+
 	switch (i.op) {
 	default:
 		if (isxsel(i.op))
