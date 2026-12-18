@@ -37,6 +37,12 @@ ieq(Ins *ia, Ins *ib)
 	return 0;
 }
 
+/* nfcxx: set per function by gvn(): a block jumps through a table of 32 or more targets (the dispatch of an interpreter
+ * loop). An instruction that equals one in a sibling arm is then not merged into it: GCM would place the merged value at
+ * the arms' common dominator, the dispatch block, and every dispatch would compute the values of all the handlers
+ * (erts's process_main did about 100 extra instructions per BEAM instruction). Merging into a dominating one is kept. */
+static int domonly;
+
 static Ins **gvntbl;
 static uint gvntbln;
 
@@ -269,7 +275,7 @@ dedupins(Fn *fn, Blk *b, Ins *i)
 		/* exception tables (nfcxx): a landing pad is entered from inside a call, along no edge, so no
 		 * value of the body may be live into it; GCM would put a value shared by the body and the pad
 		 * code where both see it. Such a function only merges into a dominating instruction. */
-		if (fn->nehpad && rtype(i1->to) == RTmp
+		if ((fn->nehpad || domonly) && rtype(i1->to) == RTmp
 		&& !dom(fn->rpo[fn->tmp[i1->to.val].bid], b))
 			return;
 		killins(fn, i, i1->to);
@@ -477,6 +483,11 @@ gvn(Fn *fn)
 
 	con01[0] = getcon(0, fn);
 	con01[1] = getcon(1, fn);
+
+	domonly = 0;
+	for (b=fn->start; b; b=b->link)
+		if (b->jmp.type == Jjtab && b->ntab >= 32)
+			domonly = 1;
 
 	/* copy.c uses the visit bit */
 	for (b=fn->start; b; b=b->link)
