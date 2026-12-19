@@ -597,6 +597,31 @@ sel(Ins i, Fn *fn)
 	}
 }
 
+/* the comparison the block's branch tests goes last, where the
+ * branch takes C: nothing after it in the block can change the
+ * values it reads */
+static void
+sinkcmp(Blk *b, Fn *fn)
+{
+	Ins *i, x;
+	int k, c;
+
+	if (b->jmp.type != Jjnz || rtype(b->jmp.arg) != RTmp
+	|| fn->tmp[b->jmp.arg.val].nuse != 1)
+		return;
+	for (i=&b->ins[b->nins]; i>b->ins;)
+		if (req((--i)->to, b->jmp.arg)) {
+			if (!iscmp(i->op, &k, &c)
+			|| (rtype(i->arg[0]) == RTmp && i->arg[0].val < Tmp0)
+			|| (rtype(i->arg[1]) == RTmp && i->arg[1].val < Tmp0))
+				return;
+			x = *i;
+			memmove(i, i+1, (&b->ins[b->nins] - (i+1)) * sizeof x);
+			b->ins[b->nins-1] = x;
+			return;
+		}
+}
+
 void
 csky_isel(Fn *fn)
 {
@@ -644,6 +669,7 @@ csky_isel(Fn *fn)
 				if (rslot(p->arg[a], fn) != -1)
 					fixarg(&p->arg[a], fn);
 			}
+		sinkcmp(b, fn);
 		/* a comparison only the branch after it uses leaves
 		 * its result in C: nothing emitted past here changes it */
 		if (b->jmp.type == Jjnz && rtype(b->jmp.arg) == RTmp) {
@@ -668,6 +694,8 @@ csky_isel(Fn *fn)
 			sel(*--i, fn);
 		idup(b, curi, &insb[NIns]-curi);
 	}
+
+	hoistcon(fn);
 
 	if (debug['I']) {
 		fprintf(stderr, "\n> After instruction selection:\n");

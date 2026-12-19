@@ -1045,3 +1045,133 @@ rotate(Fn *fn)
 		}
 	}
 }
+
+/* Loop-invariant constants (nfcxx, csky): instruction selection puts a constant into a register where it is used, so
+ * a loop loads it on every turn. A loop without calls (whose registers would have to survive them) keeps up to
+ * HOISTCON of them in registers set before it; a copy of one already set there is that register. */
+
+#define HOISTCON 4
+
+static int
+samecon(Fn *fn, Ref a, Ref b)
+{
+	Con *x, *y;
+
+	x = &fn->con[a.val];
+	y = &fn->con[b.val];
+	return x->type == y->type && x->bits.i == y->bits.i
+		&& (x->type != CAddr || (x->sym.id == y->sym.id
+		&& x->sym.type == y->sym.type));
+}
+
+static void
+sub(Ref *r, Ref from, Ref to)
+{
+	if (req(*r, from))
+		*r = to;
+}
+
+static void
+renametmp(Fn *fn, Ref from, Ref to)
+{
+	Blk *b;
+	Phi *p;
+	Ins *i;
+	Mem *m;
+	uint a;
+
+	for (b=fn->start; b; b=b->link) {
+		for (p=b->phi; p; p=p->link)
+			for (a=0; a<p->narg; a++)
+				sub(&p->arg[a], from, to);
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			sub(&i->arg[0], from, to);
+			sub(&i->arg[1], from, to);
+		}
+		sub(&b->jmp.arg, from, to);
+	}
+	for (m=fn->mem; m<&fn->mem[fn->nmem]; m++) {
+		sub(&m->base, from, to);
+		sub(&m->index, from, to);
+	}
+}
+
+void
+hoistcon(Fn *fn)
+{
+	Blk *h, *b, *ph, **stack;
+	Ins *i, *ins, set[HOISTCON];
+	uint *mark, stamp, n, p, bi, nset, k, nins;
+	int nph, back, call;
+
+	fillcfg(fn);
+	filluse(fn);
+	filldom(fn);
+	mark = emalloc(fn->nblk * sizeof mark[0]);
+	/* inner loops first, so that what they set moves out again */
+	for (n=fn->nblk; n-- > 0;) {
+		h = fn->rpo[n];
+		back = 0;
+		for (p=0; p<h->npred; p++)
+			if (dom(h, h->pred[p]))
+				back = 1;
+		if (!back)
+			continue;
+		stamp = h->id + 1;
+		loopbody(h, mark, stamp, &stack);
+		ph = 0;
+		nph = 0;
+		for (p=0; p<h->npred; p++)
+			if (!inloop(mark, stamp, h->pred[p])) {
+				ph = h->pred[p];
+				nph++;
+			}
+		/* a rotated loop's guard will do: setting a register
+		 * changes neither memory nor C */
+		if (nph != 1)
+			continue;
+		call = 0;
+		for (bi=0; bi<fn->nblk && !call; bi++) {
+			b = fn->rpo[bi];
+			if (inloop(mark, stamp, b))
+				for (i=b->ins; i<&b->ins[b->nins]; i++)
+					if (i->op == Ocall)
+						call = 1;
+		}
+		if (call)
+			continue;
+		nset = 0;
+		for (bi=0; bi<fn->nblk; bi++) {
+			b = fn->rpo[bi];
+			if (!inloop(mark, stamp, b))
+				continue;
+			for (i=b->ins; i<&b->ins[b->nins]; i++) {
+				if (i->op != Ocopy || i->cls != Kw
+				|| rtype(i->arg[0]) != RCon
+				|| rtype(i->to) != RTmp || i->to.val < Tmp0
+				|| fn->tmp[i->to.val].ndef != 1)
+					continue;
+				for (k=0; k<nset; k++)
+					if (samecon(fn, set[k].arg[0], i->arg[0]))
+						break;
+				if (k < nset)
+					renametmp(fn, i->to, set[k].to);
+				else if (nset < HOISTCON)
+					set[nset++] = *i;
+				else
+					continue;
+				*i = (Ins){.op = Onop};
+			}
+		}
+		if (nset == 0)
+			continue;
+		nins = ph->nins + nset;
+		ins = alloc(nins * sizeof ins[0]);
+		if (ph->nins)
+			memcpy(ins, ph->ins, ph->nins * sizeof ins[0]);
+		memcpy(ins + ph->nins, set, nset * sizeof ins[0]);
+		idup(ph, ins, nins);
+	}
+	free(mark);
+	filluse(fn);
+}

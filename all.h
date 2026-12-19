@@ -679,6 +679,7 @@ void gvn(Fn *);
 int pinned(Ins *);
 void gcm(Fn *);
 void licm(Fn *);
+void hoistcon(Fn *);   /* loop-invariant constants of selected code (licm.c, nfcxx) */
 void ivsr(Fn *);   /* loop strength reduction of addresses (licm.c, nfcxx) */
 void rotate(Fn *);   /* loop rotation (licm.c, nfcxx) */
 

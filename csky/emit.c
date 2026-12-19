@@ -461,7 +461,8 @@ csky_emitfn(Fn *fn, FILE *f)
 	Blk *b, *s;
 	Ins *i;
 	E *e;
-	char *idx;
+	char *idx, *bz;
+	Ins *last;
 
 	e = &(E){.f = f, .fn = fn};
 	/* r8 is set up only where sp moves (salloc) or something
@@ -538,11 +539,23 @@ csky_emitfn(Fn *fn, FILE *f)
 		if (ehlpbegin(fn, b, f) && !fn->dynalloc)
 			fputs("\tmov sp, r8\n", f);
 		fuse = 0;
+		/* a test against 0 the branch takes is a bnez or bez */
+		bz = 0;
+		for (last=&b->ins[b->nins]; last>b->ins && (last-1)->op == Onop;)
+			last--;
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
 			if (i->op == Onop)
 				continue;
 			if (iscmp(i->op, &k, &c)) {
 				assert(k == Kw && c < NCmpI);
+				if (req(i->to, R) && i == last-1
+				&& (c == Cieq || c == Cine)
+				&& rtype(i->arg[1]) == RCon && ival(i->arg[1], e) == 0
+				&& rtype(i->arg[0]) == RTmp) {
+					bz = reg(i->arg[0]);
+					fuse = c == Cine ? 1 : -1;
+					continue;
+				}
 				pos = cmp(i, c, e);
 				if (req(i->to, R)) {
 					/* for the branch */
@@ -626,10 +639,9 @@ csky_emitfn(Fn *fn, FILE *f)
 				 * slot when no register is left */
 				if (rtype(b->jmp.arg) == RSlot) {
 					mem("ld.w", SCRATCH, b->jmp.arg, 4, e);
-					fprintf(f, "\tcmpnei "SCRATCH", 0\n");
+					bz = SCRATCH;
 				} else
-					fprintf(f, "\tcmpnei %s, 0\n",
-						reg(b->jmp.arg));
+					bz = reg(b->jmp.arg);
 			}
 		Branch:
 			/* n: the branch to s2 is taken when C is n */
@@ -640,8 +652,13 @@ csky_emitfn(Fn *fn, FILE *f)
 				b->s2 = s;
 				n = !n;
 			}
-			fprintf(f, "\t%s %sbb%d\n", n ? "jbt" : "jbf",
-				T.asloc, id0+b->s2->id);
+			if (bz)
+				fprintf(f, "\t%s %s, %sbb%d\n",
+					n ? "jbnez" : "jbez", bz,
+					T.asloc, id0+b->s2->id);
+			else
+				fprintf(f, "\t%s %sbb%d\n", n ? "jbt" : "jbf",
+					T.asloc, id0+b->s2->id);
 			goto Jmp;
 		}
 	}
