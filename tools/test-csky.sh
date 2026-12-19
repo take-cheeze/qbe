@@ -41,6 +41,14 @@ for t in "$@"; do
 	fi
 	extract driver $t > $tmp/drv.c
 	extract output $t > $tmp/out
+	# OUTLINE=1: the module goes through csky-outline.py first
+	if test -n "$OUTLINE"; then
+		if ! python3 -I $dir/csky-outline.py --as "${CSKY_AS:-csky-elf-as} -mcpu=ck803" \
+			$tmp/t.s $tmp/o.s 2>$tmp/err; then
+			echo "[outline: `tail -1 $tmp/err`]"; fail=$((fail+1)); continue
+		fi
+		mv $tmp/o.s $tmp/t.s
+	fi
 	src=$tmp/t.s
 	test -s $tmp/drv.c && src="$tmp/drv.c $tmp/t.s"
 	if ! $cc -O1 -fsigned-char -o $tmp/exe $rt $src -lm 2>$tmp/err; then

@@ -452,8 +452,16 @@ csky_emitfn(Fn *fn, FILE *f)
 				lbl = 0;
 			break;
 		case Jjnz:
-			if (!fuse)
-				fprintf(f, "\tcmpnei %s, 0\n", reg(b->jmp.arg));
+			if (!fuse) {
+				/* spill leaves the condition in its
+				 * slot when no register is left */
+				if (rtype(b->jmp.arg) == RSlot) {
+					mem("ld.w", SCRATCH, b->jmp.arg, 4, e);
+					fprintf(f, "\tcmpnei "SCRATCH", 0\n");
+				} else
+					fprintf(f, "\tcmpnei %s, 0\n",
+						reg(b->jmp.arg));
+			}
 			/* n: the branch to s2 is taken when C is n */
 			n = fuse == -1;
 			if (b->link == b->s2) {

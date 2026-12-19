@@ -21,6 +21,9 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 
 	pfx = n[0] == '"' ? "" : T.assym;
 	sfx = "";
+	/* csky's gas reads .bss as a directive with operands */
+	if (s == SecBss && !l->thread && strcmp(T.name, "csky") == 0)
+		sec[0][SecBss] = ".section .bss";
 	if (T.apple && l->thread) {
 		l->sec = "__DATA";
 		l->secf = "__thread_data,thread_local_regular";

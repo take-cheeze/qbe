@@ -90,6 +90,8 @@ check-i386: qbe
 
 check-csky: qbe
 	tools/test-csky.sh
+	OUTLINE=1 tools/test-csky.sh
+	tools/test-csky-outline.sh
 
 check-amd64_win: qbe
 	TARGET=amd64_win tools/test.sh all
