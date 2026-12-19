@@ -101,8 +101,11 @@ Again:
 		for (t=0; bsiter(b->in, &t); t++)
 			nlv[KBASE(f->tmp[t].cls)]++;
 		if (rtype(b->jmp.arg) == RCall) {
-			assert((int)bscount(b->in) == T.nrglob &&
-				b->in->t[0] == T.rglob);
+			/* a returning block with a call that unwinds to a
+			 * landing pad also has the pad's values live out */
+			assert(b->ehmode == EhPad || f->eh_lp
+				|| ((int)bscount(b->in) == T.nrglob &&
+				b->in->t[0] == T.rglob));
 			b->in->t[0] |= T.retregs(b->jmp.arg, nlv);
 		} else
 			bset(b->jmp.arg, b, nlv, f->tmp);

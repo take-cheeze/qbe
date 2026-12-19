@@ -509,8 +509,6 @@ refuse(Fn *fn)
 			/* static linking: direct references */
 			c->sym.type &= ~SExt;
 		}
-	if (fn->eh_lp || fn->ehtab)
-		err(msg, "exception handling", fn->name);
 }
 
 /* soft float and libgcc */
@@ -795,6 +793,15 @@ csky_abi(Fn *fn)
 						break;
 				selcall(fn, i0, i, &ral);
 				i = i0;
+				break;
+			case Oehptr:
+			case Oehsel:
+				/* the personality installs them in r0, r1 */
+				if (!b->ehpad)
+					err("%s is only for a landing pad",
+						optab[i->op].name);
+				emit(Ocopy, Kw, i->to,
+					TMP(i->op == Oehptr ? R0 : R1), R);
 				break;
 			case Ovastart:
 				selvastart(fn, nw, i->arg[0]);

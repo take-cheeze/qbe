@@ -384,18 +384,25 @@ void
 csky_emitfn(Fn *fn, FILE *f)
 {
 	static int id0;
-	int save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse;
+	int save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high;
 	Blk *b, *s;
 	Ins *i;
 	E *e;
 
 	e = &(E){.f = f, .fn = fn};
-	nsave = 0;
-	save[nsave++] = 15;
-	save[nsave++] = 8;
+	/* push and pop take r4 up to some register, and r15: the
+	 * frame pointer r8 and every callee-save in use */
+	high = 8;
 	for (r=csky_rclob; *r>=0; r++)
-		if (fn->reg & BIT(*r))
-			save[nsave++] = atoi(rname[*r] + 1);
+		if (fn->reg & BIT(*r)) {
+			n = atoi(rname[*r] + 1);
+			if (n > high)
+				high = n;
+		}
+	nsave = 0;
+	for (n=4; n<=high; n++)
+		save[nsave++] = n;
+	save[nsave++] = 15;
 	e->fsz = 4 * (uint64_t)fn->slot;
 	e->fsz = (e->fsz + 7) & -8;
 	if (e->fsz > INT32_MAX/2)
@@ -403,21 +410,38 @@ csky_emitfn(Fn *fn, FILE *f)
 	e->argoff = e->fsz + 4 * nsave;
 
 	emitfnlnk(fn->name, &fn->lnk, f);
+	if (!nounwind)
+		fputs("\t.cfi_startproc\n", f);
+	ehfnbegin(fn, f);
 	if (fn->vararg) {
 		fputs("\tsubi sp, sp, 16\n", f);
 		for (k=0; k<4; k++)
 			fprintf(f, "\tst.w r%d, (sp, %d)\n", k, 4*k);
 	}
-	fprintf(f, "\tsubi sp, sp, %d\n", 4*nsave);
-	for (k=0; k<nsave; k++)
-		fprintf(f, "\tst.w r%d, (sp, %d)\n", save[k], 4*k);
+	fprintf(f, "\tpush r4-r%d, r15\n", high);
+	if (!nounwind) {
+		n = 4*nsave + (fn->vararg ? 16 : 0);
+		fprintf(f, "\t.cfi_def_cfa_offset %d\n", n);
+		for (k=0; k<nsave; k++)
+			fprintf(f, "\t.cfi_offset %d, %d\n",
+				save[k], 4*k - n + (fn->vararg ? 16 : 0));
+	}
 	if (e->fsz)
 		addimm("sp", "sp", -(int64_t)e->fsz, e);
 	fputs("\tmov r8, sp\n", f);
+	if (!nounwind) {
+		if (e->fsz)
+			fprintf(f, "\t.cfi_def_cfa_offset %"PRIu64"\n",
+				e->fsz + 4*nsave + (fn->vararg ? 16 : 0));
+		fputs("\t.cfi_def_cfa_register 8\n", f);
+	}
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
 		if (lbl || b->npred > 1)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
+		/* the unwinder leaves sp as the call had it */
+		if (ehlpbegin(fn, b, f) && !fn->dynalloc)
+			fputs("\tmov sp, r8\n", f);
 		fuse = 0;
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
 			if (i->op == Onop)
@@ -433,6 +457,12 @@ csky_emitfn(Fn *fn, FILE *f)
 				continue;
 			}
 			fuse = 0;
+			if (i->op == Ocall) {
+				ehcsbegin(fn, b, i, f);
+				emitins(i, e);
+				ehcsend(fn, b, i, f);
+				continue;
+			}
 			emitins(i, e);
 		}
 		lbl = 1;
@@ -444,9 +474,14 @@ csky_emitfn(Fn *fn, FILE *f)
 			fputs("\tmov sp, r8\n", f);
 			if (e->fsz)
 				addimm("sp", "sp", e->fsz, e);
+			if (!fn->vararg) {
+				fprintf(f, "\tpop r4-r%d, r15\n", high);
+				break;
+			}
+			/* pop returns: the variadic area is above */
 			for (k=0; k<nsave; k++)
 				fprintf(f, "\tld.w r%d, (sp, %d)\n", save[k], 4*k);
-			addimm("sp", "sp", 4*nsave + (fn->vararg ? 16 : 0), e);
+			addimm("sp", "sp", 4*nsave + 16, e);
 			fputs("\trts\n", f);
 			break;
 		case Jjmp:
@@ -484,5 +519,8 @@ csky_emitfn(Fn *fn, FILE *f)
 		}
 	}
 	id0 += fn->nblk;
+	if (!nounwind)
+		fputs("\t.cfi_endproc\n", f);
 	elf_emitfnfin(fn->name, f);
+	ehfnend(fn, f);
 }

@@ -261,13 +261,14 @@ ehdwref(char *name, FILE *f)
 		"\t.hidden DW.ref.%s\n"
 		"\t.weak DW.ref.%s\n"
 		"\t.section .data.rel.local.DW.ref.%s,\"awG\",@progbits,DW.ref.%s,comdat\n"
-		"\t.p2align 3\n"
+		"\t.p2align %d\n"
 		"\t.type DW.ref.%s, @object\n"
-		"\t.size DW.ref.%s, 8\n"
+		"\t.size DW.ref.%s, %d\n"
 		"DW.ref.%s:\n"
-		"\t.quad %s\n"
+		"\t.%s %s\n"
 		"\t.text\n",
-		name, name, name, name, name, name, name, name
+		name, name, name, name, T.ptr32 ? 2 : 3,
+		name, name, T.ptr32 ? 4 : 8, name, T.ptr32 ? "long" : "quad", name
 	);
 }
 
@@ -437,17 +438,17 @@ ehfnend(Fn *fn, FILE *f)
 	if (persdef)
 		return;
 	persdef = 1;
-	fputs(
+	fprintf(f,
 		"\t.hidden DW.ref.__gcc_personality_v0\n"
 		"\t.weak DW.ref.__gcc_personality_v0\n"
 		"\t.section .data.rel.local.DW.ref.__gcc_personality_v0,\"awG\",@progbits,DW.ref.__gcc_personality_v0,comdat\n"
-		"\t.p2align 3\n"
+		"\t.p2align %d\n"
 		"\t.type DW.ref.__gcc_personality_v0, @object\n"
-		"\t.size DW.ref.__gcc_personality_v0, 8\n"
+		"\t.size DW.ref.__gcc_personality_v0, %d\n"
 		"DW.ref.__gcc_personality_v0:\n"
-		"\t.quad __gcc_personality_v0\n"
+		"\t.%s __gcc_personality_v0\n"
 		"\t.text\n",
-		f
+		T.ptr32 ? 2 : 3, T.ptr32 ? 4 : 8, T.ptr32 ? "long" : "quad"
 	);
 }
 

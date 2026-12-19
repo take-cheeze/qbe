@@ -1038,7 +1038,12 @@ typecheck(Fn *fn)
 		}
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			for (n=0; n<2; n++) {
+				/* the exception and the selector are pointer
+				 * wide */
 				k = argcls(i, n);
+				if ((i->op == Oehptr || i->op == Oehsel)
+				&& i->cls != Kptr)
+					k = Ke;
 				r = i->arg[n];
 				t = &fn->tmp[r.val];
 				if (k == Ke)

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Exceptions thrown through code that csky-outline.py merged: tools/csky/
+# Exception handling: exceptions thrown through code that csky-outline.py
+# merged, and through QBE's landing pads (test/csky/eh.ssa). tools/csky/
 # outline-eh.cpp built by csky-elf-g++ (CSKY_CC sets the toolchain prefix
 # through CSKY_PREFIX), with and without the merge, must print the same.
 dir=`dirname "$0"`
@@ -33,4 +34,16 @@ for o in -Os -O2; do
 		echo "outline eh $o [fail: $ra $rb]"; fail=1
 	fi
 done
+# landing pads that QBE writes (test/csky/eh.ssa), merged and not
+"${bin:-$dir/../qbe}" -t csky -o $tmp/q.s $dir/../test/csky/eh.ssa || exit 1
+python3 -I $dir/csky-outline.py --as "${P}as -mcpu=ck803" $tmp/q.s $tmp/qm.s || exit 1
+$cc -Os -c $dir/csky/eh-driver.cpp -o $tmp/d.o || exit 1
+link $tmp/a "$tmp/q.s $tmp/d.o" 2>$tmp/err && link $tmp/b "$tmp/qm.s $tmp/d.o" 2>$tmp/err || { cat $tmp/err; exit 1; }
+timeout 60 $qemu -cpu ck803 $tmp/a >$tmp/a.out 2>&1; ra=$?
+timeout 60 $qemu -cpu ck803 $tmp/b >$tmp/b.out 2>&1; rb=$?
+if test $ra = 0 && test $rb = 0 && cmp -s $tmp/a.out $tmp/b.out && cmp -s $tmp/a.out $dir/csky/eh.out; then
+	echo "qbe landing pads [ok]"
+else
+	echo "qbe landing pads [fail: $ra $rb]"; diff $dir/csky/eh.out $tmp/a.out | head; fail=1
+fi
 exit $fail
