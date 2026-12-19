@@ -23,6 +23,7 @@ struct E {
 	/* what the frame is addressed from: sp while nothing moves
 	 * it (16-bit loads and stores), else r8 */
 	char *fp;
+	int nsave;
 };
 
 #define SCRATCH "r13"
@@ -387,6 +388,22 @@ emitins(Ins *i, E *e)
 		if (rtype(i->arg[0]) == RCon) {
 			c = con(i->arg[0], e);
 			assert(c->type == CAddr);
+			/* __builtin_return_address(0) and
+			 * __builtin_frame_address(0), which only the
+			 * function's own frame can answer: r15 is the
+			 * last register push stored, and the frame
+			 * address is sp as the function was entered */
+			if (strcmp(str(c->sym.id), "__pathb_retaddr") == 0) {
+				addimm("r0", "r8",
+					e->fsz + 4 * (e->nsave - 1), e);
+				fputs("\tld.w r0, (r0, 0)\n", e->f);
+				break;
+			}
+			if (strcmp(str(c->sym.id), "__pathb_frameaddr") == 0) {
+				addimm("r0", "r8", e->fsz + 4 * e->nsave
+					+ (e->fn->vararg ? 16 : 0), e);
+				break;
+			}
 			fprintf(e->f, "\tjbsr %s%s",
 				str(c->sym.id)[0] == '"' ? "" : T.assym,
 				str(c->sym.id));
@@ -451,6 +468,7 @@ csky_emitfn(Fn *fn, FILE *f)
 		save[nsave++] = n;
 	save[nsave++] = 15;
 	e->fsz = 4 * (uint64_t)fn->slot;
+	e->nsave = nsave;
 	e->fsz = (e->fsz + 7) & -8;
 	if (e->fsz > INT32_MAX/2)
 		die("frame too large");
