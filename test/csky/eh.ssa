@@ -1,5 +1,6 @@
-# skip csky: run by tools/test-csky-outline.sh with tools/csky/eh-driver.cpp
+# skip csky
 # Landing pads in QBE frames: exceptions thrown by C++ pass through them,
+# (run by tools/test-csky-outline.sh)
 # are caught by type in them, and run their cleanups; values live across
 # the throwing calls are there in the pads.
 
@@ -21,6 +22,58 @@ function w $catchrec(w %n, w %x, w %k) {
 	%m =w sub %n, 1
 	%y =w add %x, 1
 	%r1 =w call $catchrec(w %m, w %y, w %k)
+	%r2 =w add %r1, 1
+	ret %r2
+@pad
+	ehpad 0 1
+	%e =w ehptr
+	%s =w ehsel
+	%c =w ceqw %s, 1
+	jnz %c, @catch, @resume
+@resume
+	call $_Unwind_Resume(w %e)
+	hlt
+@catch
+	ehunwind 0
+	%p =w call $__cxa_begin_catch(w %e)
+	%h =w ceqw %n, %k
+	jnz %h, @here, @again
+@here
+	ehunwind 0
+	%v =w loadw %p
+	call $__cxa_end_catch()
+	%w =w mul %n, 1000
+	%res =w add %v, %w
+	ret %res
+@again
+	ehunwind @endpad
+	call $__cxa_rethrow()
+	hlt
+@endpad
+	ehpad 1
+	%e2 =w ehptr
+	call $__cxa_end_catch()
+	jmp @resume2
+@resume2
+	call $_Unwind_Resume(w %e2)
+	hlt
+}
+
+# the same again, so that the two share code when merged
+export
+function w $catchrec2(w %n, w %x, w %k) {
+@start
+	ehtype 1 $_ZTIi
+	%z =w ceqw %n, 0
+	jnz %z, @bottom, @deeper
+@bottom
+	%r =w call $thrower(w %x)
+	ret %r
+@deeper
+	ehunwind @pad
+	%m =w sub %n, 1
+	%y =w add %x, 1
+	%r1 =w call $catchrec2(w %m, w %y, w %k)
 	%r2 =w add %r1, 1
 	ret %r2
 @pad

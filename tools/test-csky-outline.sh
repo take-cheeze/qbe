@@ -37,6 +37,7 @@ done
 # landing pads that QBE writes (test/csky/eh.ssa), merged and not
 "${bin:-$dir/../qbe}" -t csky -o $tmp/q.s $dir/../test/csky/eh.ssa || exit 1
 python3 -I $dir/csky-outline.py --as "${P}as -mcpu=ck803" $tmp/q.s $tmp/qm.s || exit 1
+grep -q 'bsr	__outlined' $tmp/qm.s || { echo "nothing merged in eh.ssa"; exit 1; }
 $cc -Os -c $dir/csky/eh-driver.cpp -o $tmp/d.o || exit 1
 link $tmp/a "$tmp/q.s $tmp/d.o" 2>$tmp/err && link $tmp/b "$tmp/qm.s $tmp/d.o" 2>$tmp/err || { cat $tmp/err; exit 1; }
 timeout 60 $qemu -cpu ck803 $tmp/a >$tmp/a.out 2>&1; ra=$?
