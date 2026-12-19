@@ -1215,6 +1215,8 @@ parsefields(Field *fld, Typ *ty, int t)
 			a = ty1->align < 0 ? 0 : ty1->align;
 			break;
 		}
+		if (T.align4 && a > 2)
+			a = 2;
 		if (a > al)
 			al = a;
 		a = (1 << a) - 1;

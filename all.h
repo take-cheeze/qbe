@@ -64,6 +64,8 @@ struct Target {
 	char assym[4];
 	uint cansel:1;
 	uint blitcall:1; /* a large block copy is a call to memmove: the target's argregs and CALL encoding are the sysv ones */
+	uint strict:1;   /* loads and stores must be aligned (csky): a blit copies bytes unless both ends are known aligned */
+	uint align4:1;   /* aggregate members of 8 bytes are only aligned on 4 (csky ABI) */
 	uint ptr32:1;    /* pointers are 32-bit, of class w (i386); the IL's memory operands are then w */
 	uint regparm:2;  /* i386: the first integer arguments go in eax, edx, ecx (gcc's -mregparm) */
 	uint machtab:1;  /* Mach-O exception tables: CFI for every non-leaf function, the LSDA in __gcc_except_tab (arm64 Apple) */
