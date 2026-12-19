@@ -130,6 +130,7 @@ static void
 mem(char *op, char *r, Ref a, int sz, E *e)
 {
 	uint64_t off;
+	Mem *m;
 
 	if (rtype(a) == RSlot) {
 		off = slotoff(a, e);
@@ -140,6 +141,11 @@ mem(char *op, char *r, Ref a, int sz, E *e)
 			fprintf(e->f, "\taddu "SCRATCH", "SCRATCH", r8\n");
 			fprintf(e->f, "\t%s %s, ("SCRATCH", 0)\n", op, r);
 		}
+	} else if (rtype(a) == RMem) {
+		m = &e->fn->mem[a.val];
+		assert(rtype(m->base) == RTmp);
+		fprintf(e->f, "\t%s %s, (%s, %"PRId64")\n", op, r,
+			reg(m->base), m->offset.bits.i);
 	} else
 		fprintf(e->f, "\t%s %s, (%s, 0)\n", op, r, reg(a));
 }

@@ -33,5 +33,6 @@ Target T_csky = {
 	.ptr32 = 1,
 	.strict = 1,
 	.align4 = 1,
+	.keephint = 1,
 	.blitcall = 1,
 };

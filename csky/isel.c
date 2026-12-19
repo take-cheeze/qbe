@@ -68,6 +68,281 @@ imm(int op, Ref r, Fn *fn)
 	return 0;
 }
 
+/* Address folding.  The offsets of a load or store go into
+ * the instruction, and the addresses of fast locals and of
+ * symbols are computed again at each use: a register holding
+ * one across calls costs more than the addi or lrw. */
+
+enum { VNone, VFrame, VSym, VReg };
+
+typedef struct {
+	int kind;
+	Ref base;    /* VReg: the temporary the offset is added to */
+	int32_t off; /* VFrame: from r8; VReg: from base */
+	Con con;     /* VSym: the symbol and offset */
+} Val;
+
+static Val *val;
+static int nval;
+
+static int
+accsize(int op)
+{
+	switch (op) {
+	case Ostorew: case Oload: case Oloadsw: case Oloaduw:
+		return 4;
+	case Ostoreh: case Oloadsh: case Oloaduh:
+		return 2;
+	}
+	return 1;
+}
+
+static int
+offok(int64_t off, int sz)
+{
+	return off >= 0 && off % sz == 0 && off <= 4095 * sz;
+}
+
+static int
+isaddrarg(Ins *i, int n)
+{
+	return (isload(i->op) && n == 0) || (isstore(i->op) && n == 1);
+}
+
+static Val
+valof(Ref r, Fn *fn)
+{
+	Val v;
+	int s;
+
+	memset(&v, 0, sizeof v);
+	if (rtype(r) == RCon) {
+		if (fn->con[r.val].type == CAddr) {
+			v.kind = VSym;
+			v.con = fn->con[r.val];
+		}
+	} else if (rtype(r) == RTmp && r.val >= Tmp0) {
+		s = fn->tmp[r.val].slot;
+		if (s >= 0) {
+			v.kind = VFrame;
+			v.off = 4 * s;
+		} else if ((int)r.val < nval)
+			v = val[r.val];
+	}
+	return v;
+}
+
+static void
+findvals(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+	Val v;
+	int64_t c;
+	uint n;
+	int k;
+
+	nval = fn->ntmp;
+	val = emalloc(nval * sizeof val[0]);
+	for (n=0; n<fn->nblk; n++) {
+		b = fn->rpo[n];
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (rtype(i->to) != RTmp || i->to.val < Tmp0
+			|| i->cls != Kw)
+				continue;
+			c = 0;
+			k = 0;
+			if (i->op == Ocopy)
+				v = valof(i->arg[0], fn);
+			else if (i->op == Oadd && isconbits(fn, i->arg[1], &c))
+				k = 1, v = valof(i->arg[0], fn);
+			else if (i->op == Oadd && isconbits(fn, i->arg[0], &c))
+				k = 1, v = valof(i->arg[1], fn);
+			else if (i->op == Osub && isconbits(fn, i->arg[1], &c))
+				k = 1, c = -c, v = valof(i->arg[0], fn);
+			else
+				continue;
+			c = (int32_t)c;
+			if (v.kind == VNone) {
+				/* an offset from a temporary: folded
+				 * where only loads and stores use it */
+				Ref a;
+
+				if (!k || c < 0)
+					continue;
+				a = rtype(i->arg[0]) == RTmp ? i->arg[0] : i->arg[1];
+				if (rtype(a) != RTmp || a.val < Tmp0
+				|| fn->tmp[a.val].slot != -1)
+					continue;
+				v.kind = VReg;
+				v.base = a;
+				v.off = c;
+			} else if (v.kind == VSym)
+				v.con.bits.i += c;
+			else
+				v.off += c;
+			val[i->to.val] = v;
+		}
+	}
+}
+
+/* whether every use of t is the address of a load or store
+ * that takes the offset */
+static int
+onlyaddr(uint t, int32_t off, Fn *fn)
+{
+	Use *u;
+	Ins *i;
+	int n;
+
+	for (u=fn->tmp[t].use; u<&fn->tmp[t].use[fn->tmp[t].nuse]; u++) {
+		if (u->type != UIns)
+			return 0;
+		i = u->u.ins;
+		for (n=0; n<2; n++)
+			if (req(i->arg[n], TMP(t))
+			&& (!isaddrarg(i, n) || !offok(off, accsize(i->op))))
+				return 0;
+	}
+	return 1;
+}
+
+static Ref
+mem(Ref base, int64_t off, Fn *fn)
+{
+	Mem *m;
+
+	vgrow(&fn->mem, ++fn->nmem);
+	m = &fn->mem[fn->nmem-1];
+	memset(m, 0, sizeof *m);
+	m->base = base;
+	m->offset.type = CBits;
+	m->offset.bits.i = off;
+	return MEM(fn->nmem-1);
+}
+
+/* the operand to use for r, computed (before what is emitted
+ * next: emit() goes backwards) if it has to be */
+static Ref
+remat(Ref r, Fn *fn)
+{
+	Val v;
+	Ref t;
+
+	if (rtype(r) != RTmp || (int)r.val >= nval)
+		return r;
+	v = val[r.val];
+	if (fn->tmp[r.val].slot != -1)
+		return r;
+	if (v.kind == VFrame) {
+		t = newtmp("isel", Kw, fn);
+		emit(Oadd, Kw, t, TMP(R8), getcon(v.off, fn));
+		return t;
+	}
+	if (v.kind == VSym) {
+		t = newtmp("isel", Kw, fn);
+		emit(Ocopy, Kw, t, newcon(&v.con, fn), R);
+		return t;
+	}
+	return r;
+}
+
+/* emits the load or store i with its address folded; returns
+ * 0 when there is nothing to fold */
+static int
+foldaddr(Ins i, int n, char *folded, Fn *fn)
+{
+	Val v;
+	Ref a, t;
+	int sz;
+	Con c;
+	Ins *p;
+
+	a = i.arg[n];
+	sz = accsize(i.op);
+	v = valof(a, fn);
+	if (v.kind == VFrame && offok(v.off, sz))
+		i.arg[n] = mem(TMP(R8), v.off, fn);
+	else if (v.kind == VReg && folded[a.val])
+		i.arg[n] = mem(v.base, v.off, fn);
+	else if (v.kind == VSym && offok(v.con.bits.i, sz)) {
+		/* the address of the symbol alone, so that the
+		 * literal is shared */
+		c = v.con;
+		c.bits.i = 0;
+		t = newtmp("isel", Kw, fn);
+		i.arg[n] = mem(t, v.con.bits.i, fn);
+		emiti(i);
+		p = curi;
+		p->arg[!n] = remat(p->arg[!n], fn);
+		emit(Ocopy, Kw, t, newcon(&c, fn), R);
+		return 1;
+	} else
+		return 0;
+	/* emiti() first: what remat() emits runs before */
+	emiti(i);
+	p = curi;
+	p->arg[!n] = remat(p->arg[!n], fn);
+	return 1;
+}
+
+static void
+addrfold(Fn *fn)
+{
+	Blk *b, **sb;
+	Ins *i, *i1;
+	Phi *p;
+	char *folded;
+	uint t, a;
+	int n;
+
+	filluse(fn);
+	findvals(fn);
+	folded = emalloc(nval);
+	for (t=Tmp0; t<(uint)nval; t++)
+		if (val[t].kind == VReg)
+			folded[t] = onlyaddr(t, val[t].off, fn);
+	for (b=fn->start; b; b=b->link) {
+		curi = &insb[NIns];
+		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)
+			for (p=(*sb)->phi; p; p=p->link) {
+				for (a=0; p->blk[a] != b; a++)
+					assert(a+1 < p->narg);
+				p->arg[a] = remat(p->arg[a], fn);
+			}
+		b->jmp.arg = remat(b->jmp.arg, fn);
+		for (i=&b->ins[b->nins]; i!=b->ins;) {
+			--i;
+			if (isload(i->op) && foldaddr(*i, 0, folded, fn))
+				continue;
+			if (isstore(i->op) && foldaddr(*i, 1, folded, fn))
+				continue;
+			emiti(*i);
+			i1 = curi;
+			/* definitions of addresses are kept as they are:
+			 * they are dead once their uses are rewritten */
+			if (rtype(i->to) == RTmp && i->to.val < (uint)nval
+			&& val[i->to.val].kind != VNone)
+				continue;
+			for (n=0; n<2; n++)
+				if (!isalloc(i->op))
+					i1->arg[n] = remat(i1->arg[n], fn);
+		}
+		idup(b, curi, &insb[NIns]-curi);
+	}
+	free(folded);
+	free(val);
+	val = 0;
+	nval = 0;
+	filluse(fn);
+	/* filluse() does not see the registers of memory operands */
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			for (n=0; n<2; n++)
+				if (rtype(i->arg[n]) == RMem)
+					chuse(fn->mem[i->arg[n].val].base, +1, fn);
+}
+
 static void
 selalloc(Ins i, Fn *fn)
 {
@@ -204,6 +479,8 @@ csky_isel(Fn *fn)
 				fn->slot += sz;
 				*i = (Ins){.op = Onop};
 			}
+
+	addrfold(fn);
 
 	for (b=fn->start; b; b=b->link) {
 		if (b->jmp.type == Jjtab)
