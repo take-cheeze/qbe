@@ -232,6 +232,70 @@ onlyaddr(uint t, int32_t off, Fn *fn)
 	return 1;
 }
 
+/* base + (index << shift), for ldr and str */
+typedef struct {
+	Ref base, index;
+	int shift;
+} Sum;
+
+/* the sums a load or store can take as its address: an add of
+ * two temporaries only loads and stores use, with a shift or a
+ * multiply by up to 8 on one side.  base is R for the rest. */
+static Sum *
+findsums(Fn *fn)
+{
+	Sum *sum, *scaled, x;
+	Blk *b;
+	Ins *i;
+	Ref a0, a1;
+	int64_t c;
+	uint n, t;
+	int k;
+
+	sum = emalloc(nval * sizeof sum[0]);
+	scaled = emalloc(nval * sizeof scaled[0]);
+	for (n=0; n<fn->nblk; n++) {
+		b = fn->rpo[n];
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (rtype(i->to) != RTmp || i->to.val < Tmp0
+			|| i->to.val >= (uint)nval || i->cls != Kw)
+				continue;
+			t = i->to.val;
+			a0 = i->arg[0];
+			a1 = i->arg[1];
+			if ((i->op == Oshl || i->op == Omul)
+			&& rtype(a0) == RTmp && a0.val >= Tmp0
+			&& fn->tmp[a0.val].slot == -1
+			&& isconbits(fn, a1, &c)) {
+				k = -1;
+				if (i->op == Oshl && c >= 0 && c <= 3)
+					k = c;
+				if (i->op == Omul)
+					k = c == 2 ? 1 : c == 4 ? 2 : c == 8 ? 3 : -1;
+				if (k >= 0)
+					scaled[t] = (Sum){.index = a0, .shift = k};
+			}
+			if (i->op != Oadd || val[t].kind != VNone
+			|| rtype(a0) != RTmp || a0.val < Tmp0
+			|| rtype(a1) != RTmp || a1.val < Tmp0
+			|| !onlyaddr(t, 0, fn))
+				continue;
+			x = (Sum){.base = a0, .index = a1};
+			if ((int)a1.val < nval && req(scaled[a1.val].index, R)) {
+				if ((int)a0.val < nval
+				&& !req(scaled[a0.val].index, R))
+					x = (Sum){a1, scaled[a0.val].index,
+						scaled[a0.val].shift};
+			} else if ((int)a1.val < nval)
+				x = (Sum){a0, scaled[a1.val].index,
+					scaled[a1.val].shift};
+			sum[t] = x;
+		}
+	}
+	free(scaled);
+	return sum;
+}
+
 static Ref
 mem(Ref base, int64_t off, Fn *fn)
 {
@@ -272,10 +336,28 @@ remat(Ref r, Fn *fn)
 	return r;
 }
 
+/* the register for one side of a sum: the address of a local
+ * or a symbol is computed here */
+static Ref
+part(Ref r, int isbase, Fn *fn)
+{
+	Val v;
+	Ref t;
+
+	v = valof(r, fn);
+	if (v.kind != VFrame)
+		return remat(r, fn);
+	if (isbase && v.off == 0)
+		return TMP(R8);
+	t = newtmp("isel", Kw, fn);
+	emit(Oadd, Kw, t, TMP(R8), getcon(v.off, fn));
+	return t;
+}
+
 /* emits the load or store i with its address folded; returns
  * 0 when there is nothing to fold */
 static int
-foldaddr(Ins i, int n, char *folded, Fn *fn)
+foldaddr(Ins i, int n, char *folded, Sum *sum, Fn *fn)
 {
 	Val v;
 	Ref a, t;
@@ -286,6 +368,26 @@ foldaddr(Ins i, int n, char *folded, Fn *fn)
 	a = i.arg[n];
 	sz = accsize(i.op);
 	v = valof(a, fn);
+	if (rtype(a) == RTmp && a.val >= Tmp0 && (int)a.val < nval
+	&& !req(sum[a.val].base, R)) {
+		Sum x;
+		Ref r, m;
+
+		x = sum[a.val];
+		i.arg[n] = mem(x.base, 0, fn);
+		fn->mem[i.arg[n].val].index = x.index;
+		fn->mem[i.arg[n].val].scale = 1 << x.shift;
+		emiti(i);
+		p = curi;
+		p->arg[!n] = remat(p->arg[!n], fn);
+		m = p->arg[n];
+		/* a local at r8 is r8 itself; an index is never sp */
+		r = part(x.base, 1, fn);
+		fn->mem[m.val].base = r;
+		r = part(x.index, 0, fn);
+		fn->mem[m.val].index = r;
+		return 1;
+	}
 	if (v.kind == VFrame && offok(v.off, sz))
 		i.arg[n] = mem(TMP(R8), v.off, fn);
 	else if (v.kind == VReg && folded[a.val])
@@ -318,11 +420,14 @@ addrfold(Fn *fn)
 	Ins *i, *i1;
 	Phi *p;
 	char *folded;
+	Sum *sum;
+	Mem *m;
 	uint t, a;
 	int n;
 
 	filluse(fn);
 	findvals(fn);
+	sum = findsums(fn);
 	folded = emalloc(nval);
 	for (t=Tmp0; t<(uint)nval; t++)
 		if (val[t].kind == VReg)
@@ -338,9 +443,9 @@ addrfold(Fn *fn)
 		b->jmp.arg = remat(b->jmp.arg, fn);
 		for (i=&b->ins[b->nins]; i!=b->ins;) {
 			--i;
-			if (isload(i->op) && foldaddr(*i, 0, folded, fn))
+			if (isload(i->op) && foldaddr(*i, 0, folded, sum, fn))
 				continue;
-			if (isstore(i->op) && foldaddr(*i, 1, folded, fn))
+			if (isstore(i->op) && foldaddr(*i, 1, folded, sum, fn))
 				continue;
 			emiti(*i);
 			i1 = curi;
@@ -355,6 +460,7 @@ addrfold(Fn *fn)
 		}
 		idup(b, curi, &insb[NIns]-curi);
 	}
+	free(sum);
 	free(folded);
 	free(val);
 	val = 0;
@@ -364,8 +470,11 @@ addrfold(Fn *fn)
 	for (b=fn->start; b; b=b->link)
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			for (n=0; n<2; n++)
-				if (rtype(i->arg[n]) == RMem)
-					chuse(fn->mem[i->arg[n].val].base, +1, fn);
+				if (rtype(i->arg[n]) == RMem) {
+					m = &fn->mem[i->arg[n].val];
+					chuse(m->base, +1, fn);
+					chuse(m->index, +1, fn);
+				}
 }
 
 static void
@@ -447,6 +556,18 @@ sel(Ins i, Fn *fn)
 		i.arg[0] = i.arg[1];
 		i.arg[1] = r;
 		i.op = Ocmpw + cmpop(c);
+	}
+	if (i.op == Omul && rtype(i.arg[1]) == RCon
+	&& fn->con[i.arg[1].val].type == CBits) {
+		int64_t v;
+
+		v = fn->con[i.arg[1].val].bits.i & 0xffffffff;
+		if (v > 1 && (v & (v - 1)) == 0) {
+			for (n=0; (v >>= 1); n++)
+				;
+			i.op = Oshl;
+			i.arg[1] = getcon(n, fn);
+		}
 	}
 	emiti(i);
 	i1 = curi; /* fixarg() moves curi */

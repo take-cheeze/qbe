@@ -24,6 +24,7 @@ struct E {
 	 * it (16-bit loads and stores), else r8 */
 	char *fp;
 	int nsave;
+	int needfp;
 };
 
 #define SCRATCH "r13"
@@ -149,6 +150,15 @@ mem(char *op, char *r, Ref a, int sz, E *e)
 	} else if (rtype(a) == RMem) {
 		m = &e->fn->mem[a.val];
 		assert(rtype(m->base) == RTmp);
+		if (!req(m->index, R)) {
+			/* ld.w -> ldr.w, st.b -> str.b */
+			fprintf(e->f, "\t%.2sr%s %s, (%s, %s << %d)\n",
+				op, op + 2, r,
+				m->base.val == R8 ? e->fp : reg(m->base),
+				reg(m->index), m->scale == 8 ? 3
+				: m->scale == 4 ? 2 : m->scale == 2 ? 1 : 0);
+			return;
+		}
 		fprintf(e->f, "\t%s %s, (%s, %"PRId64")\n", op, r,
 			m->base.val == R8 ? e->fp : reg(m->base),
 			m->offset.bits.i);
@@ -394,13 +404,13 @@ emitins(Ins *i, E *e)
 			 * last register push stored, and the frame
 			 * address is sp as the function was entered */
 			if (strcmp(str(c->sym.id), "__pathb_retaddr") == 0) {
-				addimm("r0", "r8",
+				addimm("r0", e->fp,
 					e->fsz + 4 * (e->nsave - 1), e);
 				fputs("\tld.w r0, (r0, 0)\n", e->f);
 				break;
 			}
 			if (strcmp(str(c->sym.id), "__pathb_frameaddr") == 0) {
-				addimm("r0", "r8", e->fsz + 4 * e->nsave
+				addimm("r0", e->fp, e->fsz + 4 * e->nsave
 					+ (e->fn->vararg ? 16 : 0), e);
 				break;
 			}
@@ -447,16 +457,26 @@ void
 csky_emitfn(Fn *fn, FILE *f)
 {
 	static int id0;
-	int save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high;
+	int needfp, save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high;
 	Blk *b, *s;
 	Ins *i;
 	E *e;
 	char *idx;
 
 	e = &(E){.f = f, .fn = fn};
+	/* r8 is set up only where sp moves (salloc) or something
+	 * finds the frame by it: unwind tables and landing pads.
+	 * Elsewhere the frame is addressed from sp, whose name r8
+	 * takes */
+	needfp = !nounwind || fn->eh_lp || fn->ehtab || fn->dynalloc;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (i->op == Osalloc)
+				needfp = 1;
+	rname[R8] = needfp ? "r8" : "sp";
 	/* push and pop take r4 up to some register, and r15: the
-	 * frame pointer r8 and every callee-save in use */
-	high = 8;
+	 * frame pointer and every callee-save in use */
+	high = needfp ? 8 : 3;
 	for (r=csky_rclob; *r>=0; r++)
 		if (fn->reg & BIT(*r)) {
 			n = atoi(rname[*r] + 1);
@@ -473,6 +493,7 @@ csky_emitfn(Fn *fn, FILE *f)
 	if (e->fsz > INT32_MAX/2)
 		die("frame too large");
 	e->argoff = e->fsz + 4 * nsave;
+	e->needfp = needfp;
 	e->fp = "sp";
 	for (b=fn->start; b; b=b->link)
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
@@ -488,7 +509,10 @@ csky_emitfn(Fn *fn, FILE *f)
 		for (k=0; k<4; k++)
 			fprintf(f, "\tst.w r%d, (sp, %d)\n", k, 4*k);
 	}
-	fprintf(f, "\tpush r4-r%d, r15\n", high);
+	if (high >= 4)
+		fprintf(f, "\tpush r4-r%d, r15\n", high);
+	else
+		fputs("\tpush r15\n", f);
 	if (!nounwind) {
 		n = 4*nsave + (fn->vararg ? 16 : 0);
 		fprintf(f, "\t.cfi_def_cfa_offset %d\n", n);
@@ -498,7 +522,8 @@ csky_emitfn(Fn *fn, FILE *f)
 	}
 	if (e->fsz)
 		addimm("sp", "sp", -(int64_t)e->fsz, e);
-	fputs("\tmov r8, sp\n", f);
+	if (needfp)
+		fputs("\tmov r8, sp\n", f);
 	if (!nounwind) {
 		if (e->fsz)
 			fprintf(f, "\t.cfi_def_cfa_offset %"PRIu64"\n",
@@ -547,11 +572,15 @@ csky_emitfn(Fn *fn, FILE *f)
 			fputs("\tbkpt\n", f);
 			break;
 		case Jret0:
-			fputs("\tmov sp, r8\n", f);
+			if (needfp)
+				fputs("\tmov sp, r8\n", f);
 			if (e->fsz)
 				addimm("sp", "sp", e->fsz, e);
 			if (!fn->vararg) {
-				fprintf(f, "\tpop r4-r%d, r15\n", high);
+				if (high >= 4)
+					fprintf(f, "\tpop r4-r%d, r15\n", high);
+				else
+					fputs("\tpop r15\n", f);
 				break;
 			}
 			/* pop returns: the variadic area is above */
