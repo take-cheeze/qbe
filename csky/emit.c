@@ -20,6 +20,9 @@ struct E {
 	Fn *fn;
 	uint64_t fsz;
 	uint64_t argoff; /* r8 to argument word -4 or 0 */
+	/* what the frame is addressed from: sp while nothing moves
+	 * it (16-bit loads and stores), else r8 */
+	char *fp;
 };
 
 #define SCRATCH "r13"
@@ -134,17 +137,20 @@ mem(char *op, char *r, Ref a, int sz, E *e)
 	if (rtype(a) == RSlot) {
 		off = slotoff(a, e);
 		if (off <= 4095u * sz && off % sz == 0)
-			fprintf(e->f, "\t%s %s, (r8, %"PRIu64")\n", op, r, off);
+			fprintf(e->f, "\t%s %s, (%s, %"PRIu64")\n",
+				op, r, e->fp, off);
 		else {
 			movi(SCRATCH, off, e);
-			fprintf(e->f, "\taddu "SCRATCH", "SCRATCH", r8\n");
+			fprintf(e->f, "\taddu "SCRATCH", "SCRATCH", %s\n",
+				e->fp);
 			fprintf(e->f, "\t%s %s, ("SCRATCH", 0)\n", op, r);
 		}
 	} else if (rtype(a) == RMem) {
 		m = &e->fn->mem[a.val];
 		assert(rtype(m->base) == RTmp);
 		fprintf(e->f, "\t%s %s, (%s, %"PRId64")\n", op, r,
-			reg(m->base), m->offset.bits.i);
+			m->base.val == R8 ? e->fp : reg(m->base),
+			m->offset.bits.i);
 	} else
 		fprintf(e->f, "\t%s %s, (%s, 0)\n", op, r, reg(a));
 }
@@ -223,7 +229,7 @@ emitins(Ins *i, E *e)
 	case Oadd:
 	case Osub:
 		to = reg(i->to);
-		a = reg(i->arg[0]);
+		a = req(i->arg[0], TMP(R8)) ? e->fp : reg(i->arg[0]);
 		if (rtype(i->arg[1]) == RCon) {
 			v = ival(i->arg[1], e);
 			addimm(to, a, i->op == Oadd ? v : -(int64_t)v, e);
@@ -326,7 +332,7 @@ emitins(Ins *i, E *e)
 		break;
 	case Oaddr:
 		assert(rtype(i->arg[0]) == RSlot);
-		addimm(reg(i->to), "r8", slotoff(i->arg[0], e), e);
+		addimm(reg(i->to), e->fp, slotoff(i->arg[0], e), e);
 		break;
 	case Ocopy:
 		if (req(i->to, R) || req(i->arg[0], R) || req(i->to, i->arg[0]))
@@ -346,10 +352,15 @@ emitins(Ins *i, E *e)
 			/* a far slot needs the scratch register for
 			 * its address: go through the stack */
 			if (slotoff(i->to, e) > 4095*4) {
+				/* sp moves below: address from r8 */
+				char *fp = e->fp;
+
+				e->fp = "r8";
 				fprintf(e->f, "\tsubi sp, sp, 4\n\tst.w r0, (sp, 0)\n");
 				fprintf(e->f, "\tmov r0, "SCRATCH"\n");
 				mem("st.w", "r0", i->to, 4, e);
 				fprintf(e->f, "\tld.w r0, (sp, 0)\n\taddi sp, sp, 4\n");
+				e->fp = fp;
 			} else
 				mem("st.w", SCRATCH, i->to, 4, e);
 			break;
@@ -444,6 +455,11 @@ csky_emitfn(Fn *fn, FILE *f)
 	if (e->fsz > INT32_MAX/2)
 		die("frame too large");
 	e->argoff = e->fsz + 4 * nsave;
+	e->fp = "sp";
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (i->op == Osalloc)
+				e->fp = "r8";
 
 	emitfnlnk(fn->name, &fn->lnk, f);
 	if (!nounwind)

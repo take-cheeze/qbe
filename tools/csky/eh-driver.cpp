@@ -6,6 +6,7 @@ extern "C" {
 int catchrec(int, int, int);
 int catchrec2(int, int, int);
 long long many(int, long long, int);
+long long many2(int, long long, int);
 extern int live;
 int thrower(int x) { if (x > 100) return x; throw x; }
 void maybe(int which, int, int, int, int, int) {
@@ -26,5 +27,7 @@ int main() {
 		try { D d; std::printf("many %d: %ld\n", w, (long)many(10, 1000000007LL, w)); }
 		catch (const std::exception &e) { std::printf("many %d passed: %s\n", w, e.what()); }
 	}
+	for (int w = 0; w < 3; ++w)
+		std::printf("many2 %d: %ld\n", w, (long)many2(20, 5, w));
 	std::printf("live %d\n", live);
 }
