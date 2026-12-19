@@ -102,6 +102,22 @@ radd(RMap *m, int t, int r)
 	regu |= BIT(r);
 }
 
+/* whether a free register is outside what t avoids */
+static int
+freeunhinted(RMap *m, int t)
+{
+	bits regs;
+	int r, r0, r1;
+
+	regs = tmp[phicls(t, tmp)].hint.m | m->b->t[0];
+	r0 = KBASE(tmp[t].cls) == 0 ? T.gpr0 : T.fpr0;
+	r1 = r0 + (KBASE(tmp[t].cls) == 0 ? T.ngpr : T.nfpr);
+	for (r=r0; r<r1; r++)
+		if (!(regs & BIT(r)))
+			return 1;
+	return 0;
+}
+
 static Ref
 ralloctry(RMap *m, int t, int try)
 {
@@ -120,6 +136,12 @@ ralloctry(RMap *m, int t, int try)
 	r = tmp[t].visit;
 	if (r == -1 || bshas(m->b, r))
 		r = *hint(t);
+	/* T.keephint: a register the temporary should avoid (it is
+	 * live across a call) is not worth its hint: the moves around
+	 * each call cost more than the one the hint saves */
+	if (T.keephint && r != -1 && (tmp[phicls(t, tmp)].hint.m & BIT(r))
+	&& freeunhinted(m, t))
+		r = -1;
 	if (r == -1 || bshas(m->b, r)) {
 		if (try)
 			return R;
@@ -427,6 +449,7 @@ doblk(Blk *b, RMap *cur)
 		 * temporary if rf is available */
 		if (rf != -1 && (t = cur->w[rf]) != 0)
 		if (!bshas(cur->b, rf) && *hint(t) == rf
+		&& !(T.keephint && (tmp[phicls(t, tmp)].hint.m & BIT(rf)))
 		&& (rt = rfree(cur, t)) != -1) {
 			tmp[t].visit = -1;
 			ralloc(cur, t);

@@ -21,6 +21,9 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 
 	pfx = n[0] == '"' ? "" : T.assym;
 	sfx = "";
+	/* csky's gas reads .bss as a directive with operands */
+	if (s == SecBss && !l->thread && strcmp(T.name, "csky") == 0)
+		sec[0][SecBss] = ".section .bss";
 	if (T.apple && l->thread) {
 		l->sec = "__DATA";
 		l->secf = "__thread_data,thread_local_regular";
@@ -258,13 +261,14 @@ ehdwref(char *name, FILE *f)
 		"\t.hidden DW.ref.%s\n"
 		"\t.weak DW.ref.%s\n"
 		"\t.section .data.rel.local.DW.ref.%s,\"awG\",@progbits,DW.ref.%s,comdat\n"
-		"\t.p2align 3\n"
+		"\t.p2align %d\n"
 		"\t.type DW.ref.%s, @object\n"
-		"\t.size DW.ref.%s, 8\n"
+		"\t.size DW.ref.%s, %d\n"
 		"DW.ref.%s:\n"
-		"\t.quad %s\n"
+		"\t.%s %s\n"
 		"\t.text\n",
-		name, name, name, name, name, name, name, name
+		name, name, name, name, T.ptr32 ? 2 : 3,
+		name, name, T.ptr32 ? 4 : 8, name, T.ptr32 ? "long" : "quad", name
 	);
 }
 
@@ -434,17 +438,17 @@ ehfnend(Fn *fn, FILE *f)
 	if (persdef)
 		return;
 	persdef = 1;
-	fputs(
+	fprintf(f,
 		"\t.hidden DW.ref.__gcc_personality_v0\n"
 		"\t.weak DW.ref.__gcc_personality_v0\n"
 		"\t.section .data.rel.local.DW.ref.__gcc_personality_v0,\"awG\",@progbits,DW.ref.__gcc_personality_v0,comdat\n"
-		"\t.p2align 3\n"
+		"\t.p2align %d\n"
 		"\t.type DW.ref.__gcc_personality_v0, @object\n"
-		"\t.size DW.ref.__gcc_personality_v0, 8\n"
+		"\t.size DW.ref.__gcc_personality_v0, %d\n"
 		"DW.ref.__gcc_personality_v0:\n"
-		"\t.quad __gcc_personality_v0\n"
+		"\t.%s __gcc_personality_v0\n"
 		"\t.text\n",
-		f
+		T.ptr32 ? 2 : 3, T.ptr32 ? 4 : 8, T.ptr32 ? "long" : "quad"
 	);
 }
 
@@ -461,7 +465,34 @@ emitdat(Dat *d, FILE *f)
 		[DL] = {"\t.quad", -1L},
 	};
 	static int64_t zero;
-	char *p;
+	/* T.emutls: the thread-local object NAME is the initial value
+	 * __emutls_t.NAME and the control __emutls_v.NAME: size,
+	 * alignment, the runtime's word, the initial value */
+	static char *tls;
+	static Lnk tlslnk, tplnk;
+	static uint ntls;
+	char *p, *name;
+	Lnk *lnk;
+
+	lnk = d->lnk;
+	if (T.emutls && d->type == DStart && d->lnk->thread) {
+		tlslnk = *d->lnk;
+		tls = malloc(strlen(d->name) + 1);
+		if (!tls)
+			die("out of memory");
+		strcpy(tls, d->name);
+	}
+	name = d->name;
+	if (tls) {
+		tplnk = tlslnk;
+		tplnk.thread = 0;
+		tplnk.export = 0;
+		tplnk.common = 0;
+		tplnk.sec = 0;
+		d->lnk = &tplnk;
+		p = tls[0] == '"' ? tls+1 : tls;
+		d->name = strf(PFn, "%s__emutls_t.%s", tls[0] == '"' ? "\"" : "", p);
+	}
 
 	switch (d->type) {
 	case DStart:
@@ -490,6 +521,23 @@ emitdat(Dat *d, FILE *f)
 				fprintf(f, ".size %s%s, %"PRId64"\n", p, d->name, zero);
 			else
 				fprintf(f, ".size %s%s, .-%s%s\n", p, d->name, p, d->name);
+		}
+		if (tls) {
+			int al = tlslnk.align ? tlslnk.align : 8;
+			char *q = tls[0] == '"' ? "\"" : "";
+
+			p = tls[0] == '"' ? tls+1 : tls;
+			fprintf(f, ".LtlsE%u:\n\t.data\n\t.balign 4\n", ntls);
+			if (tlslnk.export)
+				fprintf(f, "\t.globl %s__emutls_v.%s\n", q, p);
+			fprintf(f, "%s__emutls_v.%s:\n", q, p);
+			fprintf(f, "\t.int .LtlsE%u - %s\n", ntls++, d->name);
+			fprintf(f, "\t.int %d\n\t.int 0\n\t.int %s\n",
+				al, d->name);
+			fprintf(f, ".type %s__emutls_v.%s, @object\n", q, p);
+			fprintf(f, ".size %s__emutls_v.%s, 16\n", q, p);
+			free(tls);
+			tls = 0;
 		}
 		break;
 	case DZ:
@@ -523,6 +571,9 @@ emitdat(Dat *d, FILE *f)
 		}
 		break;
 	}
+	/* the parser reuses d */
+	d->name = name;
+	d->lnk = lnk;
 }
 
 typedef struct Asmbits Asmbits;
