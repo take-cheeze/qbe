@@ -44,7 +44,7 @@ fillwalign(Fn *fn)
 static void
 blit(Ref sd[2], int sz, Fn *fn)
 {
-	struct { int st, ld, cls, size; } *p, tbl[] = {
+	struct { int st, ld, cls, size; } *p, *q, tbl[] = {
 		{ Ostorel, Oload,   Kl, 8 },
 		{ Ostorew, Oload,   Kw, 4 },
 		{ Ostoreh, Oloaduh, Kw, 2 },
@@ -80,6 +80,24 @@ blit(Ref sd[2], int sz, Fn *fn)
 	p = T.ptr32 ? tbl+1 : tbl;
 	if (T.strict && !(isaligned(sd[0]) && isaligned(sd[1])))
 		p = tbl+3;
+	/* a strict target copying forwards from the top takes the odd
+	 * bytes at the end first, so that each word is at a multiple of
+	 * its size */
+	if (T.strict && fwd && p != tbl+3)
+		for (n=1; n<=2; n*=2)
+			if (sz & n) {
+				q = n == 1 ? tbl+3 : tbl+2;
+				off -= n;
+				sz -= n;
+				r = newtmp("blt", q->cls, fn);
+				r1 = newtmp("blt", Kptr, fn);
+				ro = getcon(off, fn);
+				emit(q->st, 0, R, r, r1);
+				emit(Oadd, Kptr, r1, sd[1], ro);
+				r1 = newtmp("blt", Kptr, fn);
+				emit(q->ld, q->cls, r, r1, R);
+				emit(Oadd, Kptr, r1, sd[0], ro);
+			}
 	for (; sz; p++)
 		for (n=p->size; sz>=n; sz-=n) {
 			off -= fwd ? n : 0;
