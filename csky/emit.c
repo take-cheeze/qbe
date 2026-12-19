@@ -62,11 +62,10 @@ movi(char *to, uint32_t v, E *e)
 {
 	if (v <= 0xffff)
 		fprintf(e->f, "\tmovi %s, %u\n", to, v);
-	else {
+	else if (!(v & 0xffff))
 		fprintf(e->f, "\tmovih %s, %u\n", to, v >> 16);
-		if (v & 0xffff)
-			fprintf(e->f, "\tori %s, %s, %u\n", to, to, v & 0xffff);
-	}
+	else	/* a literal: 6 bytes against 8, and shared */
+		fprintf(e->f, "\tlrw %s, %u\n", to, v);
 }
 
 static void
@@ -168,11 +167,26 @@ cmp(Ins *i, int c, E *e)
 		[Ciult] = {"cmphs", 0, 0},
 	};
 	char *a, *b;
+	uint32_t v;
 
-	if (rtype(i->arg[1]) == RCon)
-		fprintf(e->f, "\tcmpnei %s, %d\n",
-			reg(i->arg[0]), (int)ival(i->arg[1], e));
-	else {
+	if (rtype(i->arg[1]) == RCon) {
+		v = ival(i->arg[1], e);
+		if (c == Cieq || c == Cine) {
+			fprintf(e->f, "\tcmpnei %s, %u\n", reg(i->arg[0]), v);
+			return c == Cine;
+		}
+		/* x <= v is x < v+1; cmplti and cmphsi have the
+		 * sense of slt and uge */
+		if (c == Cisle || c == Cisgt || c == Ciule || c == Ciugt)
+			v++;
+		fprintf(e->f, "\t%s %s, %u\n",
+			c >= Ciuge ? "cmphsi" : "cmplti", reg(i->arg[0]), v);
+		switch (c) {
+		case Cislt: case Cisle: case Ciuge: case Ciugt:
+			return 1;
+		}
+		return 0;
+	} else {
 		a = reg(i->arg[t[c].swap]);
 		b = reg(i->arg[!t[c].swap]);
 		fprintf(e->f, "\t%s %s, %s\n", t[c].op, a, b);
@@ -240,8 +254,12 @@ emitins(Ins *i, E *e)
 		to = reg(i->to);
 		a = reg(i->arg[0]);
 		if (rtype(i->arg[1]) == RCon) {
-			fprintf(e->f, "\t%s %s, %s, %d\n",
-				opi[i->op], to, a, (int)ival(i->arg[1], e));
+			v = ival(i->arg[1], e);
+			if (i->op == Oand && (v < 0 || v > 4095))
+				fprintf(e->f, "\tandni %s, %s, %d\n", to, a, ~v);
+			else
+				fprintf(e->f, "\t%s %s, %s, %d\n",
+					opi[i->op], to, a, v);
 			break;
 		}
 		goto Three;
@@ -467,6 +485,11 @@ csky_emitfn(Fn *fn, FILE *f)
 			if (iscmp(i->op, &k, &c)) {
 				assert(k == Kw && c < NCmpI);
 				pos = cmp(i, c, e);
+				if (req(i->to, R)) {
+					/* for the branch */
+					fuse = pos ? 1 : -1;
+					continue;
+				}
 				fprintf(f, "\t%s %s\n", pos ? "mvc" : "mvcv",
 					reg(i->to));
 				fuse = b->jmp.type == Jjnz
@@ -474,7 +497,8 @@ csky_emitfn(Fn *fn, FILE *f)
 					? (pos ? 1 : -1) : 0;
 				continue;
 			}
-			fuse = 0;
+			if (b->jmp.type < Jjfieq || b->jmp.type > Jjfiult)
+				fuse = 0;
 			if (i->op == Ocall) {
 				ehcsbegin(fn, b, i, f);
 				emitins(i, e);
@@ -528,6 +552,11 @@ csky_emitfn(Fn *fn, FILE *f)
 				idx);
 			fputs("\tjmp "SCRATCH"\n", f);
 			break;
+		default:
+			c = b->jmp.type - Jjf;
+			if (c < 0 || c >= NCmpI || !fuse)
+				die("unhandled jump %d", b->jmp.type);
+			goto Branch;
 		case Jjnz:
 			if (!fuse) {
 				/* spill leaves the condition in its
@@ -539,6 +568,7 @@ csky_emitfn(Fn *fn, FILE *f)
 					fprintf(f, "\tcmpnei %s, 0\n",
 						reg(b->jmp.arg));
 			}
+		Branch:
 			/* n: the branch to s2 is taken when C is n */
 			n = fuse == -1;
 			if (b->link == b->s2) {
@@ -550,8 +580,6 @@ csky_emitfn(Fn *fn, FILE *f)
 			fprintf(f, "\t%s %sbb%d\n", n ? "jbt" : "jbf",
 				T.asloc, id0+b->s2->id);
 			goto Jmp;
-		default:
-			die("unhandled jump %d", b->jmp.type);
 		}
 	}
 	if (!nounwind)

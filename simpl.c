@@ -32,7 +32,7 @@ fillwalign(Fn *fn)
 		for (i=b->ins; i<&b->ins[b->nins]; i++) {
 			if (rtype(i->to) != RTmp)
 				continue;
-			if (isalloc(i->op)
+			if (isalloc(i->op) || (i->op == Oaddr && rtype(i->arg[0]) == RSlot)
 			|| (i->op == Ocopy && isaligned(i->arg[0]))
 			|| (i->op == Oadd && isaligned(i->arg[0])
 			 && isconbits(fn, i->arg[1], &v) && (v & 3) == 0))

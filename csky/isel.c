@@ -54,6 +54,8 @@ imm(int op, Ref r, Fn *fn)
 	case Osub:
 		return x >= -4096 && x <= 4096;
 	case Oand:
+		/* andni takes the complement */
+		return (x >= 0 && x <= 4095) || (~x >= 0 && ~x <= 4095);
 	case Oxor:
 		return x >= 0 && x <= 4095;
 	case Oor:
@@ -64,7 +66,24 @@ imm(int op, Ref r, Fn *fn)
 		return 1;
 	}
 	if (iscmp(op, &k, &c))
-		return (c == Cieq || c == Cine) && x >= 0 && x <= 0xffff;
+		switch (c) {
+		case Cieq:
+		case Cine:
+			return x >= 0 && x <= 0xffff;
+		/* cmplti and cmphsi take 1 to 65536 */
+		case Cislt:
+		case Cisge:
+			return x >= 1 && x <= 65536;
+		case Cisle:
+		case Cisgt:
+			return x >= 0 && x <= 65535;
+		case Ciult:
+		case Ciuge:
+			return (uint32_t)x >= 1 && (uint32_t)x <= 65536;
+		case Ciule:
+		case Ciugt:
+			return (uint32_t)x <= 65535;
+		}
 	return 0;
 }
 
@@ -152,6 +171,12 @@ findvals(Fn *fn)
 				continue;
 			c = 0;
 			k = 0;
+			if (i->op == Oaddr && rtype(i->arg[0]) == RSlot
+			&& rsval(i->arg[0]) >= 0) {
+				val[i->to.val] = (Val){.kind = VFrame,
+					.off = 4 * rsval(i->arg[0])};
+				continue;
+			}
 			if (i->op == Ocopy)
 				v = valof(i->arg[0], fn);
 			else if (i->op == Oadd && isconbits(fn, i->arg[1], &c))
@@ -416,6 +441,13 @@ sel(Ins i, Fn *fn)
 		i.arg[0] = i.arg[1];
 		i.arg[1] = r;
 	}
+	if (rtype(i.arg[0]) == RCon && rtype(i.arg[1]) == RTmp
+	&& iscmp(i.op, &k, &c)) {
+		r = i.arg[0];
+		i.arg[0] = i.arg[1];
+		i.arg[1] = r;
+		i.op = Ocmpw + cmpop(c);
+	}
 	emiti(i);
 	i1 = curi; /* fixarg() moves curi */
 	for (n=0; n<2; n++) {
@@ -451,7 +483,7 @@ csky_isel(Fn *fn)
 	Ins *i;
 	Phi *p;
 	uint a;
-	int n, al;
+	int n, al, k, c;
 	int64_t sz;
 
 	/* 64-bit integers (and doubles) as pairs of words */
@@ -491,6 +523,21 @@ csky_isel(Fn *fn)
 				if (rslot(p->arg[a], fn) != -1)
 					fixarg(&p->arg[a], fn);
 			}
+		/* a comparison only the branch after it uses leaves
+		 * its result in C: nothing emitted past here changes it */
+		if (b->jmp.type == Jjnz && rtype(b->jmp.arg) == RTmp) {
+			for (i=&b->ins[b->nins]; i>b->ins && (i-1)->op == Onop;)
+				i--;
+			if (i > b->ins && req((i-1)->to, b->jmp.arg)
+			&& iscmp((i-1)->op, &k, &c)
+			&& fn->tmp[b->jmp.arg.val].nuse == 1) {
+				if (rtype((i-1)->arg[0]) == RCon)
+					c = cmpop(c);
+				(i-1)->to = R;
+				b->jmp.type = Jjf + c;
+				b->jmp.arg = R;
+			}
+		}
 		if (b->jmp.type == Jjnz || b->jmp.type == Jjtab) {
 			if (rslot(b->jmp.arg, fn) != -1
 			|| rtype(b->jmp.arg) == RCon)

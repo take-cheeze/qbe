@@ -251,6 +251,65 @@ selret(Blk *b, Fn *fn)
 	}
 }
 
+/* Without dynamic allocations sp stays put: the outgoing
+ * stack arguments then have a fixed area at the bottom of the
+ * frame, in the first slots, instead of being allocated around
+ * each call.  Set for the function being lowered. */
+static int fixedargs;
+
+/* whether isel gives every alloc of fn a fixed slot */
+static int
+allfixed(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (isalloc(i->op)) {
+				if (b != fn->start || i->op != Oalloc4
+				|| rtype(i->arg[0]) != RCon
+				|| fn->con[i->arg[0].val].bits.i >= (1 << 20))
+					return 0;
+			}
+			/* the slots selcall and selpar add */
+			if (i->op == Oargc || i->op == Oparc)
+				if (typ[i->arg[0].val].align > 2)
+					return 0;
+			if (i->op == Ocall && !req(i->arg[1], R))
+				if (typ[i->arg[1].val].align > 2)
+					return 0;
+		}
+	return 1;
+}
+
+/* the most argument words any call of fn puts on the stack */
+static uint
+maxstack(Fn *fn)
+{
+	Blk *b;
+	Ins *i, *i0;
+	Arg *ac;
+	uint nw, max;
+	int hidden;
+
+	max = 0;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (i->op != Ocall)
+				continue;
+			for (i0=i; i0>b->ins; i0--)
+				if (!isarg((i0-1)->op))
+					break;
+			hidden = !req(i->arg[1], R) && retmem(i->arg[1].val);
+			ac = alloc((i-i0+1) * sizeof ac[0]);
+			nw = argsclass(i0, i, ac, Oarg, hidden);
+			if (nw > NAReg && nw - NAReg > max)
+				max = nw - NAReg;
+		}
+	return max;
+}
+
 static void
 selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 {
@@ -276,7 +335,7 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 	stk = nw > NAReg ? 4 * (nw - NAReg) : 0;
 	stk = (stk + 7) & -8;
 
-	if (stk)
+	if (stk && !fixedargs)
 		emit(Osalloc, Kw, R, getcon(-(int64_t)stk, fn), R);
 
 	if (rt) {
@@ -376,7 +435,11 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 			}
 		}
 	}
-	if (stk)
+	if (!stk)
+		return;
+	if (fixedargs)
+		emit(Oaddr, Kw, sp, SLOT(0), R);
+	else
 		emit(Osalloc, Kw, sp, getcon(stk, fn), R);
 }
 
@@ -756,6 +819,10 @@ csky_abi(Fn *fn)
 
 	for (b=fn->start; b; b=b->link)
 		b->visit = 0;
+
+	fixedargs = allfixed(fn);
+	if (fixedargs)
+		fn->slot = maxstack(fn);
 
 	/* lower parameters */
 	for (b=fn->start, i=b->ins; i<&b->ins[b->nins]; i++)
