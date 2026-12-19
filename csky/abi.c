@@ -43,10 +43,11 @@ MAKESURE(csky_arrays_ok,
 
 /* layout of call's second argument (RCall)
  *
- *  29     8    4    0
- *  |0...00|xxxx|00xx|
- *           |     ` words returned   (0..2)
- *           ` registers passed       (0..4)
+ *  29    9 8    4    0
+ *  |0...00|x|xxxx|00xx|
+ *          |  |     ` words returned   (0..2)
+ *          |  ` registers passed       (0..4)
+ *          ` r12 passes the environment
  */
 
 bits
@@ -81,6 +82,10 @@ csky_argregs(Ref r, int p[2])
 	b = 0;
 	for (j=0; j<n; j++)
 		b |= BIT(argreg[j]);
+	if (r.val & 0x100) {
+		b |= BIT(R12);
+		n++;
+	}
 	if (p) {
 		p[0] = n;
 		p[1] = 0;
@@ -115,9 +120,8 @@ argsclass(Ins *i0, Ins *i1, Arg *a, int op, uint w)
 			a->n = (a->type->size + 3) / 4;
 			break;
 		case Oargv:
-			break;
 		case Oarge:
-			err("environment arguments are not supported on %s", T.name);
+			break;
 		default:
 			die("unreachable");
 		}
@@ -316,7 +320,7 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 	Ins *i, ains[3];
 	Arg *ac, *a;
 	uint nw, j, k, n, nreg, stk;
-	Ref r, sp, pad, t[2], reg[NAReg];
+	Ref r, sp, pad, t[2], reg[NAReg], env;
 	Typ *rt;
 	RAlloc *ra;
 	int m, hidden, nret;
@@ -330,6 +334,10 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 		rt = &typ[i1->arg[1].val];
 		hidden = retmem(i1->arg[1].val);
 	}
+	env = R;
+	for (i=i0; i<i1; i++)
+		if (i->op == Oarge)
+			env = i->arg[0];
 	nw = argsclass(i0, i1, ac, Oarg, hidden);
 	nreg = nw < NAReg ? nw : NAReg;
 	stk = nw > NAReg ? 4 * (nw - NAReg) : 0;
@@ -382,11 +390,14 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
 		nret = 1;
 	}
 
-	emit(Ocall, Kw, R, i1->arg[0], CALL(nreg << 4 | nret));
+	emit(Ocall, Kw, R, i1->arg[0],
+		CALL((req(env, R) ? 0 : 0x100) | nreg << 4 | nret));
 
 	/* the copies to the argument registers, all together */
 	for (j=0; j<nreg; j++)
 		reg[j] = tmp(fn);
+	if (!req(env, R))
+		emit(Ocopy, Kw, TMP(R12), env, R);
 	for (j=nreg; j-->0;)
 		emit(Ocopy, Kw, TMP(argreg[j]), reg[j], R);
 	if (hidden)
@@ -450,15 +461,19 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
 	Arg *ac, *a;
 	Ins *i, ains[3];
 	uint nw, j, w, nreg;
-	Ref r, v, *wv, hid;
+	Ref r, v, *wv, hid, env;
 	int n, hidden;
 
 	ac = alloc((i1-i0+1) * sizeof ac[0]);
 	curi = &insb[NIns];
 	hidden = retmem(fn->retty);
+	env = R;
+	for (i=i0; i<i1; i++)
+		if (i->op == Opare)
+			env = i->to;
 	nw = argsclass(i0, i1, ac, Opar, hidden);
 	nreg = nw < NAReg ? nw : NAReg;
-	fn->reg = csky_argregs(CALL(nreg << 4), 0);
+	fn->reg = csky_argregs(CALL((req(env, R) ? 0 : 0x100) | nreg << 4), 0);
 	wv = alloc((nw+1) * sizeof wv[0]);
 
 	/* aggregates that have words in registers are stored to
@@ -513,6 +528,8 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
 	}
 
 	/* the words from the registers, first */
+	if (!req(env, R))
+		emit(Ocopy, Kw, env, TMP(R12), R);
 	for (j=nreg; j-->0;) {
 		v = wv[j];
 		emit(Ocopy, Kw, v, TMP(argreg[j]), R);
@@ -545,6 +562,108 @@ selvaarg(Fn *fn, Ins *i)
 	emit(Oload, Kw, r0, i->arg[0], R);
 }
 
+/* CK803 has no thread pointer and csky-elf-gcc no TLS model:
+ * a thread-local object is __emutls_v.NAME, and its address comes
+ * from libgcc's __emutls_get_address (emit.c's emitdat writes the
+ * object). */
+
+static Ins *tb; /* the new instructions of a block */
+static uint ntb;
+
+static void
+tadd(int op, int cls, Ref to, Ref a0, Ref a1)
+{
+	vgrow(&tb, ++ntb);
+	tb[ntb-1] = (Ins){.op = op, .cls = cls, .to = to, .arg = {a0, a1}};
+}
+
+static int
+isthread(Ref r, Fn *fn)
+{
+	return rtype(r) == RCon && fn->con[r.val].type == CAddr
+		&& (fn->con[r.val].sym.type & SThr);
+}
+
+/* appends the computation of the address r */
+static Ref
+tlsval(Ref r, Fn *fn)
+{
+	Con c, v;
+	char *n;
+	Ref t, t1;
+
+	c = fn->con[r.val];
+	n = str(c.sym.id);
+	memset(&v, 0, sizeof v);
+	v.type = CAddr;
+	v.sym.id = intern(n[0] == '"'
+		? strf(PFn, "\"__emutls_v.%s", n+1)
+		: strf(PFn, "__emutls_v.%s", n));
+	t = newtmp("tls", Kw, fn);
+	tadd(Oarg, Kw, R, newcon(&v, fn), R);
+	v.sym.id = intern("__emutls_get_address");
+	tadd(Ocall, Kw, t, newcon(&v, fn), R);
+	fn->leaf = 0;
+	if (!c.bits.i)
+		return t;
+	t1 = newtmp("tls", Kw, fn);
+	tadd(Oadd, Kw, t1, t, getcon(c.bits.i, fn));
+	return t1;
+}
+
+static void
+tlsaddr(Fn *fn)
+{
+	Blk *b;
+	Phi *p;
+	Ins *i, *i1, *j, ins;
+	uint a, k;
+	int n, any;
+
+	any = 0;
+	for (k=0; k<(uint)fn->ncon; k++)
+		if (fn->con[k].type == CAddr && (fn->con[k].sym.type & SThr))
+			any = 1;
+	if (!any)
+		return;
+	tb = vnew(0, sizeof tb[0], PFn);
+	/* phi arguments are computed at the end of the predecessor */
+	for (b=fn->start; b; b=b->link)
+		for (p=b->phi; p; p=p->link)
+			for (a=0; a<p->narg; a++)
+				if (isthread(p->arg[a], fn)) {
+					Blk *pb = p->blk[a];
+
+					ntb = 0;
+					for (i=pb->ins; i<&pb->ins[pb->nins]; i++)
+						tadd(i->op, i->cls, i->to,
+							i->arg[0], i->arg[1]);
+					p->arg[a] = tlsval(p->arg[a], fn);
+					idup(pb, tb, ntb);
+				}
+	for (b=fn->start; b; b=b->link) {
+		ntb = 0;
+		for (i=b->ins; i<&b->ins[b->nins]; i=i1) {
+			/* the arguments of a call stay together */
+			for (i1=i; i1<&b->ins[b->nins]-1 && isarg(i1->op); i1++)
+				;
+			i1++;
+			for (j=i; j<i1; j++)
+				for (n=0; n<2; n++)
+					if (isthread(j->arg[n], fn))
+						j->arg[n] = tlsval(j->arg[n], fn);
+			for (j=i; j<i1; j++) {
+				ins = *j;
+				tadd(ins.op, ins.cls, ins.to,
+					ins.arg[0], ins.arg[1]);
+			}
+		}
+		if (isthread(b->jmp.arg, fn))
+			b->jmp.arg = tlsval(b->jmp.arg, fn);
+		idup(b, tb, ntb);
+	}
+}
+
 /* what the target cannot compile is an error */
 static void
 refuse(Fn *fn)
@@ -554,22 +673,16 @@ refuse(Fn *fn)
 	Ins *i;
 	Con *c;
 
-	for (b=fn->start; b; b=b->link) {
+	for (b=fn->start; b; b=b->link)
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
-			if (INRANGE(i->op, Oxadd, Oxadd)
-			|| strncmp(optab[i->op].name, "cmpxchg", 7) == 0
-			|| strncmp(optab[i->op].name, "lock", 4) == 0
-			|| optab[i->op].name[0] == 'v')
-				if (i->op != Ovaarg && i->op != Ovastart)
-					err(msg, optab[i->op].name, fn->name);
-	}
+			/* the vectorizer's own operations */
+			if (i->op != Ovaarg && i->op != Ovastart
+			&& optab[i->op].name[0] == 'v')
+				err(msg, optab[i->op].name, fn->name);
+	/* static linking: direct references */
 	for (c=fn->con; c<&fn->con[fn->ncon]; c++)
-		if (c->type == CAddr) {
-			if (c->sym.type & SThr)
-				err(msg, "thread-local symbols", fn->name);
-			/* static linking: direct references */
+		if (c->type == CAddr)
 			c->sym.type &= ~SExt;
-		}
 }
 
 /* soft float and libgcc */
@@ -632,6 +745,19 @@ softins(Ins *i, Fn *fn)
 	k = i->cls;
 	d = k == Kd;
 	switch (i->op) {
+	/* CK803 has no atomic instructions: the calls gcc makes,
+	 * which the program's libatomic provides (on this one core,
+	 * by masking interrupts) */
+	case Oxadd:
+		r = newtmp("abi", Kw, fn);
+		emit(Ocall, k, i->to, libsym(k == Kl ? "__atomic_fetch_add_8"
+			: "__atomic_fetch_add_4", fn), R);
+		emit(Oarg, Kw, R, r, R);
+		emit(Oarg, k, R, i->arg[1], R);
+		emit(Oarg, Kw, R, i->arg[0], R);
+		emit(Ocopy, Kw, r, getcon(5, fn), R); /* seq_cst */
+		fn->leaf = 0;
+		return 1;
 	case Oadd: case Osub: case Omul: case Odiv:
 		if (KBASE(k) == 1) {
 			c = i->op == Oadd ? 0 : i->op == Osub ? 1
@@ -750,6 +876,7 @@ csky_abi0(Fn *fn)
 	Ref r;
 
 	refuse(fn);
+	tlsaddr(fn);
 	for (b=fn->start; b; b=b->link) {
 		for (p=b->phi; p; p=p->link)
 			p->cls = wcls(p->cls);
@@ -769,6 +896,20 @@ csky_abi0(Fn *fn)
 		for (i=&b->ins[b->nins]; i>b->ins;) {
 			--i;
 			ins = *i;
+			/* cmpxchg0 (address, expected) and cmpxchg1
+			 * (that pair, desired): one call */
+			if (i->op == Ocmpxchg1) {
+				assert((i-1)->op == Ocmpxchg0);
+				emit(Ocall, i->cls, i->to, libsym(i->cls == Kl
+					? "__sync_val_compare_and_swap_8"
+					: "__sync_val_compare_and_swap_4", fn), R);
+				emit(Oarg, i->cls, R, i->arg[1], R);
+				emit(Oarg, i->cls, R, (i-1)->arg[1], R);
+				emit(Oarg, Kw, R, (i-1)->arg[0], R);
+				fn->leaf = 0;
+				--i;
+				continue;
+			}
 			if (softins(&ins, fn))
 				continue;
 			if (ins.op == Ostores)

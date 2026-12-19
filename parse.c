@@ -556,9 +556,9 @@ parserefl(int arg)
 			hasenv = 1;
 			env = 1;
 			next();
-			if (T.ptr32)
+			if (T.ptr32 && strcmp(T.name, "csky") != 0)
 				err("environment arguments are not supported on %s", T.name);
-			k = Kl;
+			k = T.ptr32 ? Kw : Kl;
 			break;
 		default:
 			env = 0;
@@ -1041,7 +1041,8 @@ typecheck(Fn *fn)
 				/* the exception and the selector are pointer
 				 * wide */
 				k = argcls(i, n);
-				if ((i->op == Oehptr || i->op == Oehsel)
+				if ((i->op == Oehptr || i->op == Oehsel
+				 || i->op == Oarge || i->op == Opare)
 				&& i->cls != Kptr)
 					k = Ke;
 				r = i->arg[n];
