@@ -380,6 +380,23 @@ emitins(Ins *i, E *e)
 	}
 }
 
+static void
+emitjtabs(Fn *fn, int id0, FILE *f)
+{
+	Blk *b;
+	uint n;
+
+	for (b=fn->start; b; b=b->link)
+		if (b->jmp.type == Jjtab) {
+			fputs("\t.section .rodata\n\t.balign 4\n", f);
+			fprintf(f, "%sjt%d:\n", T.asloc, id0+b->id);
+			for (n=0; n<b->ntab; n++)
+				fprintf(f, "\t.long %sbb%d\n",
+					T.asloc, id0+b->tab[n]->id);
+			fputs("\t.text\n", f);
+		}
+}
+
 void
 csky_emitfn(Fn *fn, FILE *f)
 {
@@ -388,6 +405,7 @@ csky_emitfn(Fn *fn, FILE *f)
 	Blk *b, *s;
 	Ins *i;
 	E *e;
+	char *idx;
 
 	e = &(E){.f = f, .fn = fn};
 	/* push and pop take r4 up to some register, and r15: the
@@ -437,7 +455,7 @@ csky_emitfn(Fn *fn, FILE *f)
 	}
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
-		if (lbl || b->npred > 1)
+		if (lbl || b->npred > 1 || b->keep)
 			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
 		/* the unwinder leaves sp as the call had it */
 		if (ehlpbegin(fn, b, f) && !fn->dynalloc)
@@ -492,6 +510,24 @@ csky_emitfn(Fn *fn, FILE *f)
 			else
 				lbl = 0;
 			break;
+		case Jjtab:
+			/* an index below the table's size jumps through
+			 * it; lr is free here, the epilogue restores it */
+			if (b->ntab > 65536)
+				die("jump table too large");
+			if (rtype(b->jmp.arg) == RSlot) {
+				mem("ld.w", "r15", b->jmp.arg, 4, e);
+				idx = "r15";
+			} else
+				idx = reg(b->jmp.arg);
+			fprintf(f, "\tcmphsi %s, %u\n", idx, b->ntab);
+			fprintf(f, "\tjbt %sbb%d\n", T.asloc, id0+b->s1->id);
+			fprintf(f, "\tlrw "SCRATCH", %sjt%d\n",
+				T.asloc, id0+b->id);
+			fprintf(f, "\tldr.w "SCRATCH", ("SCRATCH", %s << 2)\n",
+				idx);
+			fputs("\tjmp "SCRATCH"\n", f);
+			break;
 		case Jjnz:
 			if (!fuse) {
 				/* spill leaves the condition in its
@@ -518,9 +554,10 @@ csky_emitfn(Fn *fn, FILE *f)
 			die("unhandled jump %d", b->jmp.type);
 		}
 	}
-	id0 += fn->nblk;
 	if (!nounwind)
 		fputs("\t.cfi_endproc\n", f);
 	elf_emitfnfin(fn->name, f);
 	ehfnend(fn, f);
+	emitjtabs(fn, id0, f);
+	id0 += fn->nblk;
 }

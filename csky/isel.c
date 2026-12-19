@@ -483,8 +483,6 @@ csky_isel(Fn *fn)
 	addrfold(fn);
 
 	for (b=fn->start; b; b=b->link) {
-		if (b->jmp.type == Jjtab)
-			die("jtab is not supported on csky");
 		curi = &insb[NIns];
 		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)
 			for (p=(*sb)->phi; p; p=p->link) {
@@ -493,7 +491,7 @@ csky_isel(Fn *fn)
 				if (rslot(p->arg[a], fn) != -1)
 					fixarg(&p->arg[a], fn);
 			}
-		if (b->jmp.type == Jjnz) {
+		if (b->jmp.type == Jjnz || b->jmp.type == Jjtab) {
 			if (rslot(b->jmp.arg, fn) != -1
 			|| rtype(b->jmp.arg) == RCon)
 				fixarg(&b->jmp.arg, fn);

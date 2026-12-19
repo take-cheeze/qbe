@@ -492,8 +492,6 @@ refuse(Fn *fn)
 	Con *c;
 
 	for (b=fn->start; b; b=b->link) {
-		if (b->jmp.type == Jjtab)
-			err(msg, "jtab", fn->name);
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			if (INRANGE(i->op, Oxadd, Oxadd)
 			|| strncmp(optab[i->op].name, "cmpxchg", 7) == 0
