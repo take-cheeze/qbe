@@ -25,6 +25,8 @@ struct E {
 	char *fp;
 	int nsave;
 	int needfp;
+	uint64_t save; /* from r8: the callee-saved registers, for
+	                * setjmp and unwind_init */
 };
 
 #define SCRATCH "r13"
@@ -209,6 +211,24 @@ cmp(Ins *i, int c, E *e)
 		fprintf(e->f, "\t%s %s, %s\n", t[c].op, a, b);
 	}
 	return t[c].pos;
+}
+
+/* r4-r7 and r9-r11 to or from their area above the slots */
+static void
+saveregs(char *op, E *e)
+{
+	static int r[] = {4, 5, 6, 7, 9, 10, 11};
+	char name[4];
+	int k;
+
+	for (k=0; k<7; k++) {
+		snprintf(name, sizeof name, "r%d", r[k]);
+		if (e->save + 4*k <= 16380)
+			fprintf(e->f, "\t%s %s, (r8, %"PRIu64")\n",
+				op, name, e->save + 4*k);
+		else
+			die("frame too large for setjmp");
+	}
 }
 
 static void
@@ -409,6 +429,43 @@ emitins(Ins *i, E *e)
 				fputs("\tld.w r0, (r0, 0)\n", e->f);
 				break;
 			}
+			/* __builtin_setjmp, __builtin_longjmp and
+			 * __builtin_unwind_init, with gcc's buffer (frame
+			 * pointer, resume address, sp), so that a frame of
+			 * either compiler receives the other's longjmp */
+			if (strcmp(str(c->sym.id), "__pathb_bsetjmp") == 0) {
+				static int n;
+
+				saveregs("st.w", e);
+				fputs("\tst.w r8, (r0, 0)\n", e->f);
+				fprintf(e->f, "\tlrw "SCRATCH", %ssj%d\n",
+					T.asloc, n);
+				fputs("\tst.w "SCRATCH", (r0, 4)\n"
+					"\tst.w sp, (r0, 8)\n"
+					"\tmovi r0, 0\n", e->f);
+				fprintf(e->f, "\tjbr %ssj%de\n%ssj%d:\n",
+					T.asloc, n, T.asloc, n);
+				/* the registers as setjmp left them, as
+				 * the code after the call expects */
+				saveregs("ld.w", e);
+				fprintf(e->f, "\tmovi r0, 1\n%ssj%de:\n",
+					T.asloc, n);
+				n++;
+				break;
+			}
+			if (strcmp(str(c->sym.id), "__pathb_blongjmp") == 0) {
+				fputs("\tld.w r8, (r0, 0)\n"
+					"\tld.w "SCRATCH", (r0, 4)\n"
+					"\tld.w sp, (r0, 8)\n"
+					"\tjmp "SCRATCH"\n", e->f);
+				break;
+			}
+			/* the callee-saved registers on the stack, for
+			 * a collector that scans it */
+			if (strcmp(str(c->sym.id), "__pathb_unwind_init") == 0) {
+				saveregs("st.w", e);
+				break;
+			}
 			if (strcmp(str(c->sym.id), "__pathb_frameaddr") == 0) {
 				addimm("r0", e->fp, e->fsz + 4 * e->nsave
 					+ (e->fn->vararg ? 16 : 0), e);
@@ -457,7 +514,7 @@ void
 csky_emitfn(Fn *fn, FILE *f)
 {
 	static int id0;
-	int needfp, save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high;
+	int needfp, regsave, save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high;
 	Blk *b, *s;
 	Ins *i;
 	E *e;
@@ -484,6 +541,23 @@ csky_emitfn(Fn *fn, FILE *f)
 			if (n > high)
 				high = n;
 		}
+	regsave = 0;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (i->op == Ocall && rtype(i->arg[0]) == RCon
+			&& fn->con[i->arg[0].val].type == CAddr) {
+				char *nm = str(fn->con[i->arg[0].val].sym.id);
+
+				if (strcmp(nm, "__pathb_bsetjmp") == 0
+				|| strcmp(nm, "__pathb_unwind_init") == 0)
+					regsave = needfp = 1;
+			}
+	/* the epilogue gives the caller all of its registers back,
+	 * whatever a longjmp left in them */
+	if (regsave) {
+		high = 11;
+		rname[R8] = "r8";
+	}
 	nsave = 0;
 	for (n=4; n<=high; n++)
 		save[nsave++] = n;
@@ -493,6 +567,10 @@ csky_emitfn(Fn *fn, FILE *f)
 	e->fsz = (e->fsz + 7) & -8;
 	if (e->fsz > INT32_MAX/2)
 		die("frame too large");
+	if (regsave) {
+		e->save = e->fsz;
+		e->fsz += 32;
+	}
 	e->argoff = e->fsz + 4 * nsave;
 	e->needfp = needfp;
 	e->fp = "sp";
