@@ -530,7 +530,10 @@ csky_emitfn(Fn *fn, FILE *f)
 	 * finds the frame by it: landing pads.  Unwind tables alone
 	 * describe it from sp, as elsewhere the frame is addressed from sp, whose name r8
 	 * takes */
-	needfp = fn->eh_lp || fn->ehtab || fn->dynalloc;
+	/* (a table with no pad to enter, as a noexcept function's, needs no
+	 * frame pointer) */
+	needfp = fn->eh_lp || (fn->ehtab && (fn->nehpad || fn->nehspec))
+		|| fn->dynalloc;
 	for (b=fn->start; b; b=b->link)
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			if (i->op == Osalloc)
