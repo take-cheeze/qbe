@@ -518,11 +518,11 @@ void
 csky_emitfn(Fn *fn, FILE *f)
 {
 	static int id0;
-	int needfp, regsave, save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high;
+	int needfp, regsave, save[NGPR], nsave, *r, c, lbl, k, pos, n, fuse, high, leaf;
 	Blk *b, *s;
 	Ins *i;
 	E *e;
-	char *idx, *bz;
+	char *idx, *bz, *bzop[2];
 	Ins *last;
 
 	e = &(E){.f = f, .fn = fn};
@@ -568,7 +568,18 @@ csky_emitfn(Fn *fn, FILE *f)
 	nsave = 0;
 	for (n=4; n<=high; n++)
 		save[nsave++] = n;
-	save[nsave++] = 15;
+	/* lr stays where it is in a function that calls nothing (a jump
+	 * table may use it for its index) and saves no register */
+	leaf = !needfp && high < 4 && !fn->vararg;
+	for (b=fn->start; leaf && b; b=b->link) {
+		if (b->jmp.type == Jjtab)
+			leaf = 0;
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (i->op == Ocall)
+				leaf = 0;
+	}
+	if (!leaf)
+		save[nsave++] = 15;
 	e->fsz = 4 * (uint64_t)fn->slot;
 	e->nsave = nsave;
 	e->fsz = (e->fsz + 7) & -8;
@@ -597,7 +608,7 @@ csky_emitfn(Fn *fn, FILE *f)
 	}
 	if (high >= 4)
 		fprintf(f, "\tpush r4-r%d, r15\n", high);
-	else
+	else if (!leaf)
 		fputs("\tpush r15\n", f);
 	if (!nounwind) {
 		n = 4*nsave + (fn->vararg ? 16 : 0);
@@ -627,11 +638,26 @@ csky_emitfn(Fn *fn, FILE *f)
 		fuse = 0;
 		/* a test against 0 the branch takes is a bnez or bez */
 		bz = 0;
+		bzop[0] = "jbnez";
+		bzop[1] = "jbez";
 		for (last=&b->ins[b->nins]; last>b->ins && (last-1)->op == Onop;)
 			last--;
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
 			if (i->op == Onop)
 				continue;
+			if (iscmp(i->op, &k, &c) && req(i->to, R) && i == last-1
+			&& (c == Cisge || c == Cisgt || c == Cisle || c == Cislt)
+			&& rtype(i->arg[1]) == RCon && ival(i->arg[1], e) == 0
+			&& rtype(i->arg[0]) == RTmp) {
+				/* blz, bhsz, bhz and blsz */
+				bz = reg(i->arg[0]);
+				bzop[0] = c == Cisge ? "jbhsz" : c == Cisgt ? "jbhz"
+					: c == Cisle ? "jblsz" : "jblz";
+				bzop[1] = c == Cisge ? "jblz" : c == Cisgt ? "jblsz"
+					: c == Cisle ? "jbhz" : "jbhsz";
+				fuse = 1;
+				continue;
+			}
 			if (iscmp(i->op, &k, &c)) {
 				assert(k == Kw && c < NCmpI);
 				if (req(i->to, R) && i == last-1
@@ -679,7 +705,7 @@ csky_emitfn(Fn *fn, FILE *f)
 				if (high >= 4)
 					fprintf(f, "\tpop r4-r%d, r15\n", high);
 				else
-					fputs("\tpop r15\n", f);
+					fputs(leaf ? "\trts\n" : "\tpop r15\n", f);
 				break;
 			}
 			/* pop returns: the variadic area is above */
@@ -740,7 +766,7 @@ csky_emitfn(Fn *fn, FILE *f)
 			}
 			if (bz)
 				fprintf(f, "\t%s %s, %sbb%d\n",
-					n ? "jbnez" : "jbez", bz,
+					bzop[n ? 0 : 1], bz,
 					T.asloc, id0+b->s2->id);
 			else
 				fprintf(f, "\t%s %sbb%d\n", n ? "jbt" : "jbf",
