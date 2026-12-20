@@ -410,7 +410,10 @@ spill(Fn *fn)
 		if (s2 && s2->id <= b->id)
 		if (!hd || s2->id >= hd->id)
 			hd = s2;
-		if (hd) {
+		/* a table whose default is a back edge: the branch below
+		 * only counts s1 and s2 and ran out of registers (csky;
+		 * amd64 keeps its code as it was) */
+		if (hd && !(T.ptr32 && b->jmp.type == Jjtab)) {
 			/* back-edge */
 			bszero(v);
 			hd->gen->t[0] |= T.rglob; /* don't spill registers */

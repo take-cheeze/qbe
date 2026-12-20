@@ -252,6 +252,9 @@ umul(Ref a, Ref b, Ref *plo, Ref *phi)
 {
 	Ref r;
 
+	/* csky turns long multiplications into calls */
+	if (strncmp(T.name, "i386", 4) != 0)
+		die("no widening multiplication on %s", T.name);
 	if (rtype(b) != RTmp) {
 		r = b;
 		b = a;

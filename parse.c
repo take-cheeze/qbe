@@ -556,9 +556,9 @@ parserefl(int arg)
 			hasenv = 1;
 			env = 1;
 			next();
-			if (T.ptr32)
+			if (T.ptr32 && strcmp(T.name, "csky") != 0)
 				err("environment arguments are not supported on %s", T.name);
-			k = Kl;
+			k = T.ptr32 ? Kw : Kl;
 			break;
 		default:
 			env = 0;
@@ -1038,7 +1038,13 @@ typecheck(Fn *fn)
 		}
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			for (n=0; n<2; n++) {
+				/* the exception and the selector are pointer
+				 * wide */
 				k = argcls(i, n);
+				if ((i->op == Oehptr || i->op == Oehsel
+				 || i->op == Oarge || i->op == Opare)
+				&& i->cls != Kptr)
+					k = Ke;
 				r = i->arg[n];
 				t = &fn->tmp[r.val];
 				if (k == Ke)
@@ -1215,6 +1221,8 @@ parsefields(Field *fld, Typ *ty, int t)
 			a = ty1->align < 0 ? 0 : ty1->align;
 			break;
 		}
+		if (T.align4 && a > 2)
+			a = 2;
 		if (a > al)
 			al = a;
 		a = (1 << a) - 1;
