@@ -47,6 +47,8 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 		fprintf(f, ".section %s", l->sec);
 		if (l->secf)
 			fprintf(f, ",%s", l->secf);
+		else if (csky && strstr(l->sec, ".rodata.str1.1"))
+			fputs(",\"aMS\",@progbits,1", f);
 	} else if (csky && !l->thread) {
 		char *q;
 
