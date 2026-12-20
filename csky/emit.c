@@ -523,10 +523,10 @@ csky_emitfn(Fn *fn, FILE *f)
 
 	e = &(E){.f = f, .fn = fn};
 	/* r8 is set up only where sp moves (salloc) or something
-	 * finds the frame by it: unwind tables and landing pads.
-	 * Elsewhere the frame is addressed from sp, whose name r8
+	 * finds the frame by it: landing pads.  Unwind tables alone
+	 * describe it from sp, as elsewhere the frame is addressed from sp, whose name r8
 	 * takes */
-	needfp = !nounwind || fn->eh_lp || fn->ehtab || fn->dynalloc;
+	needfp = fn->eh_lp || fn->ehtab || fn->dynalloc;
 	for (b=fn->start; b; b=b->link)
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			if (i->op == Osalloc)
@@ -607,7 +607,8 @@ csky_emitfn(Fn *fn, FILE *f)
 		if (e->fsz)
 			fprintf(f, "\t.cfi_def_cfa_offset %"PRIu64"\n",
 				e->fsz + 4*nsave + (fn->vararg ? 16 : 0));
-		fputs("\t.cfi_def_cfa_register 8\n", f);
+		if (needfp)
+			fputs("\t.cfi_def_cfa_register 8\n", f);
 	}
 
 	for (lbl=0, b=fn->start; b; b=b->link) {
