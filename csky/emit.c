@@ -501,12 +501,16 @@ emitjtabs(Fn *fn, int id0, FILE *f)
 
 	for (b=fn->start; b; b=b->link)
 		if (b->jmp.type == Jjtab) {
-			fputs("\t.section .rodata\n\t.balign 4\n", f);
+			/* (the table is the function's alone, and goes
+			 * with it) */
+			fprintf(f, "\t.section .rodata.%.*s,\"a\"\n\t.balign 4\n",
+				(int)strcspn(fn->name + (fn->name[0] == '"'), "\""),
+				fn->name + (fn->name[0] == '"'));
 			fprintf(f, "%sjt%d:\n", T.asloc, id0+b->id);
 			for (n=0; n<b->ntab; n++)
 				fprintf(f, "\t.long %sbb%d\n",
 					T.asloc, id0+b->tab[n]->id);
-			fputs("\t.text\n", f);
+			fputs("\t.previous\n", f);
 		}
 }
 

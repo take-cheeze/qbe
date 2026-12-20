@@ -18,12 +18,10 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 		[1][SecBss] = ".section .tbss,\"awT\"",
 	};
 	char *pfx, *sfx;
+	int csky;
 
 	pfx = n[0] == '"' ? "" : T.assym;
 	sfx = "";
-	/* csky's gas reads .bss as a directive with operands */
-	if (s == SecBss && !l->thread && strcmp(T.name, "csky") == 0)
-		sec[0][SecBss] = ".section .bss";
 	if (T.apple && l->thread) {
 		l->sec = "__DATA";
 		l->secf = "__thread_data,thread_local_regular";
@@ -41,15 +39,29 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 			pfx, n, sfx
 		);
 	}
+	/* csky is bare metal, linked with --gc-sections: each symbol in
+	 * a section of its own, as gcc's -ffunction-sections and
+	 * -fdata-sections, and functions word aligned */
+	csky = strcmp(T.name, "csky") == 0;
 	if (l->sec) {
 		fprintf(f, ".section %s", l->sec);
 		if (l->secf)
 			fprintf(f, ",%s", l->secf);
+	} else if (csky && !l->thread) {
+		char *q;
+
+		q = n[0] == '"' ? n+1 : n;
+		fprintf(f, ".section %s.%.*s,\"a%s\",@%s",
+			s == SecText ? ".text" : s == SecData ? ".data" : ".bss",
+			(int)strcspn(q, "\""), q,
+			s == SecText ? "x" : "w",
+			s == SecBss ? "nobits" : "progbits");
 	} else
 		fputs(sec[l->thread != 0][s], f);
 	fputc('\n', f);
 	if (l->align)
-		fprintf(f, ".balign %d\n", l->align);
+		fprintf(f, ".balign %d\n",
+			csky && s == SecText && l->align > 4 ? 4 : l->align);
 	if (l->export)
 		fprintf(f, ".globl %s%s\n", pfx, n);
 	fprintf(f, "%s%s%s:\n", pfx, n, sfx);
