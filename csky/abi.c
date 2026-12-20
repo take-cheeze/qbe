@@ -34,7 +34,8 @@ enum { NAReg = 4 };
 static int argreg[NAReg] = {R0, R1, R2, R3};
 
 int csky_rsave[] = {R0, R1, R2, R3, R12, -1};
-int csky_rclob[] = {R4, R5, R6, R7, R9, R10, R11, -1};
+/* r8 last: it is allocatable only without a frame pointer (csky_isel) */
+int csky_rclob[] = {R4, R5, R6, R7, R9, R10, R11, R8, -1};
 
 MAKESURE(csky_arrays_ok,
 	sizeof csky_rsave == (NGPS+1) * sizeof(int) &&

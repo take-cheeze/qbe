@@ -156,13 +156,13 @@ mem(char *op, char *r, Ref a, int sz, E *e)
 			/* ld.w -> ldr.w, st.b -> str.b */
 			fprintf(e->f, "\t%.2sr%s %s, (%s, %s << %d)\n",
 				op, op + 2, r,
-				m->base.val == R8 ? e->fp : reg(m->base),
+				m->base.val == R8 && e->needfp ? e->fp : reg(m->base),
 				reg(m->index), m->scale == 8 ? 3
 				: m->scale == 4 ? 2 : m->scale == 2 ? 1 : 0);
 			return;
 		}
 		fprintf(e->f, "\t%s %s, (%s, %"PRId64")\n", op, r,
-			m->base.val == R8 ? e->fp : reg(m->base),
+			m->base.val == R8 && e->needfp ? e->fp : reg(m->base),
 			m->offset.bits.i);
 	} else
 		fprintf(e->f, "\t%s %s, (%s, 0)\n", op, r, reg(a));
@@ -309,7 +309,8 @@ emitins(Ins *i, E *e)
 	case Oadd:
 	case Osub:
 		to = reg(i->to);
-		a = req(i->arg[0], TMP(R8)) ? e->fp : reg(i->arg[0]);
+		a = req(i->arg[0], TMP(R8)) && e->needfp
+			? e->fp : reg(i->arg[0]);
 		if (rtype(i->arg[1]) == RCon) {
 			v = ival(i->arg[1], e);
 			addimm(to, a, i->op == Oadd ? v : -(int64_t)v, e);
@@ -581,13 +582,8 @@ csky_emitfn(Fn *fn, FILE *f)
 	 * takes */
 	/* (a table with no pad to enter, as a noexcept function's, needs no
 	 * frame pointer) */
-	needfp = fn->eh_lp || (fn->ehtab && (fn->nehpad || fn->nehspec))
-		|| fn->dynalloc;
-	for (b=fn->start; b; b=b->link)
-		for (i=b->ins; i<&b->ins[b->nins]; i++)
-			if (i->op == Osalloc)
-				needfp = 1;
-	rname[R8] = needfp ? "r8" : "sp";
+	needfp = fn->usefp;
+	rname[R8] = "r8";
 	/* push and pop take r4 up to some register, and r15: the
 	 * frame pointer and every callee-save in use */
 	high = needfp ? 8 : 3;
@@ -610,10 +606,8 @@ csky_emitfn(Fn *fn, FILE *f)
 			}
 	/* the epilogue gives the caller all of its registers back,
 	 * whatever a longjmp left in them */
-	if (regsave) {
+	if (regsave)
 		high = 11;
-		rname[R8] = "r8";
-	}
 	nsave = 0;
 	for (n=4; n<=high; n++)
 		save[nsave++] = n;

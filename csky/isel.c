@@ -296,6 +296,9 @@ findsums(Fn *fn)
 	return sum;
 }
 
+/* the register the frame is addressed from */
+#define FP(fn) TMP((fn)->usefp ? R8 : SP)
+
 static Ref
 mem(Ref base, int64_t off, Fn *fn)
 {
@@ -325,7 +328,7 @@ remat(Ref r, Fn *fn)
 		return r;
 	if (v.kind == VFrame) {
 		t = newtmp("isel", Kw, fn);
-		emit(Oadd, Kw, t, TMP(R8), getcon(v.off, fn));
+		emit(Oadd, Kw, t, FP(fn), getcon(v.off, fn));
 		return t;
 	}
 	if (v.kind == VSym) {
@@ -348,9 +351,9 @@ part(Ref r, int isbase, Fn *fn)
 	if (v.kind != VFrame)
 		return remat(r, fn);
 	if (isbase && v.off == 0)
-		return TMP(R8);
+		return FP(fn);
 	t = newtmp("isel", Kw, fn);
-	emit(Oadd, Kw, t, TMP(R8), getcon(v.off, fn));
+	emit(Oadd, Kw, t, FP(fn), getcon(v.off, fn));
 	return t;
 }
 
@@ -389,7 +392,7 @@ foldaddr(Ins i, int n, char *folded, Sum *sum, Fn *fn)
 		return 1;
 	}
 	if (v.kind == VFrame && offok(v.off, sz))
-		i.arg[n] = mem(TMP(R8), v.off, fn);
+		i.arg[n] = mem(FP(fn), v.off, fn);
 	else if (v.kind == VReg && folded[a.val])
 		i.arg[n] = mem(v.base, v.off, fn);
 	else if (v.kind == VSym && offok(v.con.bits.i, sz)) {
@@ -622,6 +625,34 @@ sinkcmp(Blk *b, Fn *fn)
 		}
 }
 
+/* whether r8 has to hold the frame: sp moves (an alloc left dynamic),
+ * something finds the frame by it (a landing pad) or takes all the
+ * registers (__builtin_setjmp) */
+static int
+needfp(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+	char *nm;
+
+	if (fn->eh_lp || (fn->ehtab && (fn->nehpad || fn->nehspec))
+	|| fn->dynalloc)
+		return 1;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (i->op == Osalloc || isalloc(i->op))
+				return 1;
+			if (i->op == Ocall && rtype(i->arg[0]) == RCon
+			&& fn->con[i->arg[0].val].type == CAddr) {
+				nm = str(fn->con[i->arg[0].val].sym.id);
+				if (strcmp(nm, "__pathb_bsetjmp") == 0
+				|| strcmp(nm, "__pathb_unwind_init") == 0)
+					return 1;
+			}
+		}
+	return 0;
+}
+
 void
 csky_isel(Fn *fn)
 {
@@ -657,6 +688,12 @@ csky_isel(Fn *fn)
 				fn->slot += sz;
 				*i = (Ins){.op = Onop};
 			}
+
+	/* what is left of the allocs is dynamic; without a frame pointer
+	 * r8 is one more register to allocate */
+	fn->usefp = needfp(fn);
+	T.rglob = fn->usefp ? BIT(R8) | BIT(SP) : BIT(SP);
+	T.nrglob = fn->usefp ? 2 : 1;
 
 	addrfold(fn);
 

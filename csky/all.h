@@ -10,7 +10,7 @@ enum CskyReg {
 
 	NGPR = SP - R0 + 1,
 	NGPS = R12 - R0 + 1,
-	NCLR = R11 - R4 + 1,
+	NCLR = R11 - R4 + 2, /* and r8 */
 };
 MAKESURE(csky_reg_not_tmp, SP < (int)Tmp0);
 

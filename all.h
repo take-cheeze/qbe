@@ -471,6 +471,7 @@ struct Fn {
 	int salign;
 	char vararg;
 	char dynalloc;
+	char usefp; /* csky: r8 is the frame pointer, not allocatable */
 	char leaf;
 	char *name;
 	Lnk lnk;
