@@ -231,6 +231,53 @@ saveregs(char *op, E *e)
 	}
 }
 
+/* The FPU's operations: operands and result are in general
+ * registers, moved through vr0 and vr1 (which the C code of
+ * -mfloat-abi=softfp does not keep across calls either) */
+static int
+emitfpu(Ins *i, E *e)
+{
+	static struct { int op; char *insn; } ar[] = {
+		{Oxfadd, "fadds"}, {Oxfsub, "fsubs"},
+		{Oxfmul, "fmuls"}, {Oxfdiv, "fdivs"},
+	};
+	static struct { int op; char *insn, *mv; } cm[] = {
+		{Oxfceq, "fcmpnes", "mvcv"}, {Oxfcne, "fcmpnes", "mvc"},
+		{Oxfclt, "fcmplts", "mvc"}, {Oxfcge, "fcmphss", "mvc"},
+		{Oxfco, "fcmpuos", "mvcv"}, {Oxfcuo, "fcmpuos", "mvc"},
+	};
+	static struct { int op; char *insn; } cv[] = {
+		{Oxfstosi, "fstosi.rz"}, {Oxfstoui, "fstoui.rz"},
+		{Oxfsitos, "fsitos"}, {Oxfuitos, "fuitos"},
+	};
+	int k;
+
+	for (k=0; k<4; k++)
+		if (i->op == ar[k].op) {
+			fprintf(e->f, "\tfmtvrl vr0, %s\n\tfmtvrl vr1, %s\n",
+				reg(i->arg[0]), reg(i->arg[1]));
+			fprintf(e->f, "\t%s vr0, vr0, vr1\n", ar[k].insn);
+			fprintf(e->f, "\tfmfvrl %s, vr0\n", reg(i->to));
+			return 1;
+		}
+	for (k=0; k<6; k++)
+		if (i->op == cm[k].op) {
+			fprintf(e->f, "\tfmtvrl vr0, %s\n\tfmtvrl vr1, %s\n",
+				reg(i->arg[0]), reg(i->arg[1]));
+			fprintf(e->f, "\t%s vr0, vr1\n", cm[k].insn);
+			fprintf(e->f, "\t%s %s\n", cm[k].mv, reg(i->to));
+			return 1;
+		}
+	for (k=0; k<4; k++)
+		if (i->op == cv[k].op) {
+			fprintf(e->f, "\tfmtvrl vr0, %s\n", reg(i->arg[0]));
+			fprintf(e->f, "\t%s vr0, vr0\n", cv[k].insn);
+			fprintf(e->f, "\tfmfvrl %s, vr0\n", reg(i->to));
+			return 1;
+		}
+	return 0;
+}
+
 static void
 emitins(Ins *i, E *e)
 {
@@ -251,6 +298,8 @@ emitins(Ins *i, E *e)
 	if (i->cls != Kw && !isstore(i->op) && i->op != Ocall
 	&& i->op != Onop && i->op != Odbgloc)
 		die("class %c on csky (%s)", "wlsd"[i->cls], optab[i->op].name);
+	if (emitfpu(i, e))
+		return;
 	switch (i->op) {
 	case Onop:
 		break;

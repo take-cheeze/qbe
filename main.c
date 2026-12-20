@@ -37,6 +37,7 @@ extern Target T_rv64;
 extern Target T_i386;
 extern Target T_i386_regparm3;
 extern Target T_csky;
+extern Target T_csky_fpu;
 
 static Target *tlist[] = {
 	&T_amd64_sysv,
@@ -48,6 +49,7 @@ static Target *tlist[] = {
 	&T_i386,
 	&T_i386_regparm3,
 	&T_csky,
+	&T_csky_fpu,
 	0
 };
 static FILE *outf;

@@ -715,6 +715,59 @@ libcall(char *name, int k, Ref to, int ka, Ref a, int kb, Ref b, Fn *fn)
 	fn->leaf = 0;
 }
 
+/* the single precision operations of a CK803 FPU; returns 0
+ * for the others, which stay calls */
+static int
+fpuins(Ins *i, Fn *fn)
+{
+	static int arith[] = {Oxfadd, Oxfsub, Oxfmul, Oxfdiv};
+	/* a > b is b < a, a <= b is b >= a */
+	static struct { int op, swap; } cmps[] = {
+		[Cfeq] = {Oxfceq, 0},
+		[Cfne] = {Oxfcne, 0},
+		[Cflt] = {Oxfclt, 0},
+		[Cfgt] = {Oxfclt, 1},
+		[Cfge] = {Oxfcge, 0},
+		[Cfle] = {Oxfcge, 1},
+		[Cfo] = {Oxfco, 0},
+		[Cfuo] = {Oxfcuo, 0},
+	};
+	int c, ka;
+
+	switch (i->op) {
+	case Oadd: case Osub: case Omul: case Odiv:
+		if (i->cls != Ks)
+			return 0;
+		c = i->op == Oadd ? 0 : i->op == Osub ? 1
+			: i->op == Omul ? 2 : 3;
+		emit(arith[c], Kw, i->to, i->arg[0], i->arg[1]);
+		return 1;
+	case Ostosi:
+	case Ostoui:
+		if (i->cls != Kw)
+			return 0;
+		emit(i->op == Ostosi ? Oxfstosi : Oxfstoui, Kw, i->to,
+			i->arg[0], R);
+		return 1;
+	case Oswtof:
+	case Ouwtof:
+		if (i->cls != Ks)
+			return 0;
+		emit(i->op == Oswtof ? Oxfsitos : Oxfuitos, Kw, i->to,
+			i->arg[0], R);
+		return 1;
+	default:
+		break;
+	}
+	if (iscmp(i->op, &ka, &c) && ka == Ks && c >= NCmpI) {
+		c -= NCmpI;
+		emit(cmps[c].op, i->cls, i->to, i->arg[cmps[c].swap],
+			i->arg[!cmps[c].swap]);
+		return 1;
+	}
+	return 0;
+}
+
 /* lowers the instruction if it needs libgcc or is about
  * floats; returns 0 when it is to be kept (with its class
  * changed to the integer one) */
@@ -744,6 +797,8 @@ softins(Ins *i, Fn *fn)
 
 	k = i->cls;
 	d = k == Kd;
+	if (T.hardfp && fpuins(i, fn))
+		return 1;
 	switch (i->op) {
 	/* CK803 has no atomic instructions: the calls gcc makes,
 	 * which the program's libatomic provides (on this one core,
