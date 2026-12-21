@@ -18,6 +18,7 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 		[1][SecBss] = ".section .tbss,\"awT\"",
 	};
 	char *pfx, *sfx;
+	int csky;
 
 	pfx = n[0] == '"' ? "" : T.assym;
 	sfx = "";
@@ -38,15 +39,31 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 			pfx, n, sfx
 		);
 	}
+	/* csky is bare metal, linked with --gc-sections: each symbol in
+	 * a section of its own, as gcc's -ffunction-sections and
+	 * -fdata-sections, and functions word aligned */
+	csky = strcmp(T.name, "csky") == 0;
 	if (l->sec) {
 		fprintf(f, ".section %s", l->sec);
 		if (l->secf)
 			fprintf(f, ",%s", l->secf);
+		else if (csky && strstr(l->sec, ".rodata.str1.1"))
+			fputs(",\"aMS\",@progbits,1", f);
+	} else if (csky && !l->thread) {
+		char *q;
+
+		q = n[0] == '"' ? n+1 : n;
+		fprintf(f, ".section %s.%.*s,\"a%s\",@%s",
+			s == SecText ? ".text" : s == SecData ? ".data" : ".bss",
+			(int)strcspn(q, "\""), q,
+			s == SecText ? "x" : "w",
+			s == SecBss ? "nobits" : "progbits");
 	} else
 		fputs(sec[l->thread != 0][s], f);
 	fputc('\n', f);
 	if (l->align)
-		fprintf(f, ".balign %d\n", l->align);
+		fprintf(f, ".balign %d\n",
+			csky && s == SecText && l->align > 4 ? 4 : l->align);
 	if (l->export)
 		fprintf(f, ".globl %s%s\n", pfx, n);
 	fprintf(f, "%s%s%s:\n", pfx, n, sfx);
@@ -56,6 +73,397 @@ void
 emitfnlnk(char *n, Lnk *l, FILE *f)
 {
 	emitlnk(n, l, SecText, f);
+}
+
+/* Landing pads (fn->eh_lp, the block labeled eh.lp; live.c). The system unwinder enters the pad at a call of the function
+   that a throw unwinds, and the pad resumes the unwind (cproc's cleanup lowering, nfcxx). The call sites and their pad are
+   in the function's LSDA (.gcc_except_table), which the personality reads: gcc's __gcc_personality_v0, which with no
+   catch types treats a call site with action 0 as a cleanup. The landing pads use DW_EH_PE_* offsets from the function.
+
+   Exception tables (nfcxx, fn->ehtab: the ehtype/ehpad/ehunwind/ehnoexcept directives, all.h Blk.ehmode): several
+   landing pads, catch clauses and std::terminate, in the Itanium C++ ABI's LSDA. The personality is
+   libstdc++'s __gxx_personality_v0; a landing pad reads the exception and the selector it installs from their registers
+   (ehptr, ehsel: %rax and %rdx, x0 and x1; the abi passes make them copies), as gcc's __builtin_eh_pointer does.
+   A call of a block with a pad (EhPad) is a call site with that pad and
+   the pad's actions (its catch clauses' type ids, then a cleanup when ehclean); a call that unwinds through the
+   function (EhDefault) is a call site with no pad; a call that terminates (EhTerm, or EhDefault in an ehnoexcept
+   function) has no call site, and the personality calls std::terminate when an exception leaves it. */
+static uint ehnext, ehcur, ehcs;   /* numbers of the functions with a pad, of the current one, and of its call sites */
+static uint *ehcsv;                /* the current function's call sites: the label number of each one's start */
+static uint *ehcsve;               /* and of its end: a site merges the calls after it with the same pad */
+static uint ehcscur;               /* the label number of the call being emitted */
+static int ehcsbrk;
+static int ehcsskip;               /* the call being emitted is of a nothrow callee (ehnothrowcall) */                /* a call with no call site came since the last one: the next does not merge */
+static Blk **ehcslp;               /* exception tables: the landing pad of each call site (0: none) */
+static uint nehcsv, ehcsvcap;
+static int ehtabon;                /* the current function has exception tables (an LSDA) */
+
+static int
+ehneedtab(Fn *fn)
+{
+	return fn->ehtab && (fn->nehpad || fn->ehnoexc || fn->nehspec);
+}
+
+void
+ehfnbegin(Fn *fn, FILE *f)
+{
+	char pers[64];
+
+	ehtabon = 0;
+	/* a leaf makes no call: nothing unwinds through it, and the target writes no CFI for it */
+	if (!fn->eh_lp && (!ehneedtab(fn) || fn->leaf))
+		return;
+	if (T.apple && (!T.machtab || fn->eh_lp))
+		die("landing pads need ELF unwind tables (no Apple target)");
+	ehcur = ++ehnext;
+	nehcsv = 0;
+	ehcsbrk = 0;
+	ehtabon = !fn->eh_lp;
+	/* the personality: a DW.ref indirection (ELF), or the symbol itself, whose GOT entry the assembler makes (Mach-O,
+	   as clang's output does) */
+	if (T.apple)
+		snprintf(pers, sizeof pers, "%s__gxx_personality_v0", T.assym);
+	else
+		snprintf(pers, sizeof pers, "DW.ref.%s", ehtabon ? "__gxx_personality_v0" : "__gcc_personality_v0");
+	/* the LSDA pointer: pcrel (0x1b) on ELF; on Mach-O the aligned absolute form (16), as clang's, because the assembler
+	   cannot put a pcrel LSDA into __LD,__compact_unwind (its entries come out 84 bytes long, and ld64 rejects them) */
+	fprintf(f,
+		"%sEHfs%u:\n"
+		"\t.cfi_personality 0x9b, %s\n"
+		"\t.cfi_lsda %s, %sEHL%u\n",
+		T.asloc, ehcur, pers, T.apple ? "16" : "0x1b", T.asloc, ehcur
+	);
+}
+
+int
+ehlpbegin(Fn *fn, Blk *b, FILE *f)
+{
+	if (ehtabon) {
+		if (!b->ehpad)
+			return 0;
+		fprintf(f, "%sEHp%u_%u:\n", T.asloc, ehcur, b->id);
+		return 1;
+	}
+	if (b != fn->eh_lp)
+		return 0;
+	fprintf(f, "%sEHlp%u:\n", T.asloc, ehcur);
+	return 1;
+}
+
+/* the landing pad of a call of b (exception tables), or -1 when the call has no call site entry */
+static Blk *
+ehcallpad(Fn *fn, Blk *b, int *none)
+{
+	*none = 0;
+	switch (b->ehmode) {
+	case EhPad:
+		return b->ehlp;
+	case EhTerm:
+		*none = 1;
+		return 0;
+	default:
+		*none = fn->ehnoexc;
+		return 0;
+	}
+}
+
+/* a direct call of a callee the function lists with ehnothrow: no exception leaves it, so it needs no call site
+   entry, and it may sit inside the range of any (as gcc's calls of nothrow functions do) */
+static int
+ehnothrowcall(Fn *fn, Ins *i)
+{
+	Con *c;
+	uint k;
+
+	if (!fn->nehnothrow || rtype(i->arg[0]) != RCon)
+		return 0;
+	c = &fn->con[i->arg[0].val];
+	if (c->type != CAddr || c->bits.i != 0)
+		return 0;
+	for (k=0; k<fn->nehnothrow; k++)
+		if (fn->ehnothrow[k] == c->sym.id)
+			return 1;
+	return 0;
+}
+
+/* a call of the function, outside its landing pad: its address range is a call site of the LSDA */
+void
+ehcsbegin(Fn *fn, Blk *b, Ins *i, FILE *f)
+{
+	Blk *lp;
+	int none;
+
+	ehcsskip = ehnothrowcall(fn, i);
+	if (ehcsskip)
+		return;
+	if (ehtabon) {
+		lp = ehcallpad(fn, b, &none);
+		if (none) {
+			ehcsbrk = 1;
+			return;
+		}
+	} else {
+		if (!fn->eh_lp)
+			return;
+		if (b == fn->eh_lp) {
+			ehcsbrk = 1;
+			return;
+		}
+		lp = 0;
+	}
+	ehcscur = ++ehcs;
+	/* as gcc does, a call with the pad of the call site before it, and no call without a site between them, extends
+	   that site: the instructions between two calls throw nothing */
+	if (nehcsv && !ehcsbrk && ehcslp[nehcsv-1] == lp) {
+		ehcsve[nehcsv-1] = ehcscur;
+		return;
+	}
+	ehcsbrk = 0;
+	if (nehcsv == ehcsvcap) {
+		ehcsvcap = ehcsvcap ? 2 * ehcsvcap : 16;
+		ehcsv = realloc(ehcsv, ehcsvcap * sizeof ehcsv[0]);
+		ehcsve = realloc(ehcsve, ehcsvcap * sizeof ehcsve[0]);
+		ehcslp = realloc(ehcslp, ehcsvcap * sizeof ehcslp[0]);
+		if (!ehcsv || !ehcsve || !ehcslp)
+			die("out of memory");
+	}
+	ehcslp[nehcsv] = lp;
+	ehcsve[nehcsv] = ehcscur;
+	ehcsv[nehcsv++] = ehcscur;
+	fprintf(f, "%sEHcsb%u:\n", T.asloc, ehcscur);
+}
+
+void
+ehcsend(Fn *fn, Blk *b, Ins *i, FILE *f)
+{
+	int none;
+
+	(void)i;
+	if (ehcsskip)
+		return;
+	if (ehtabon) {
+		ehcallpad(fn, b, &none);
+		if (none)
+			return;
+	} else if (!fn->eh_lp || b == fn->eh_lp)
+		return;
+	fprintf(f, "%sEHcse%u:\n", T.asloc, ehcscur);
+}
+
+/* DW.ref.NAME: an indirection the LSDA and the CIE reach PC-relatively (as gcc does), once per file */
+static void
+ehdwref(char *name, FILE *f)
+{
+	static char **done;
+	static uint ndone;
+	uint k;
+
+	if (T.apple)
+		return;   /* Mach-O names the symbols and their GOT entries itself (ehtabend, ehfnbegin) */
+	for (k=0; k<ndone; k++)
+		if (strcmp(done[k], name) == 0)
+			return;
+	done = realloc(done, (ndone + 1) * sizeof done[0]);
+	if (!done)
+		die("out of memory");
+	/* a copy, not name: a type's symbol is in the function's pool, freed after it */
+	done[ndone] = malloc(strlen(name) + 1);
+	if (!done[ndone])
+		die("out of memory");
+	strcpy(done[ndone++], name);
+	fprintf(f,
+		"\t.hidden DW.ref.%s\n"
+		"\t.weak DW.ref.%s\n"
+		"\t.section .data.rel.local.DW.ref.%s,\"awG\",@progbits,DW.ref.%s,comdat\n"
+		"\t.p2align %d\n"
+		"\t.type DW.ref.%s, @object\n"
+		"\t.size DW.ref.%s, %d\n"
+		"DW.ref.%s:\n"
+		"\t.%s %s\n"
+		"\t.text\n",
+		name, name, name, name, T.ptr32 ? 2 : 3,
+		name, name, T.ptr32 ? 4 : 8, name, T.ptr32 ? "long" : "quad", name
+	);
+}
+
+/* the dynamic exception specification of a landing pad: its own list (ehspecpad), else the function's (ehspec) */
+static int
+ehpadspec(Fn *fn, Blk *lp)
+{
+	return lp->nehspecs || fn->nehspec;
+}
+
+static void
+ehtabend(Fn *fn, FILE *f)
+{
+	uint k, c, t, j, nrec, rec;
+	Blk *lp;
+	int types, anyspec;
+	char *L = T.asloc;   /* the local label prefix: ".L" (ELF), "L" (Mach-O, where only L names are assembler-local) */
+
+	anyspec = fn->nehspec != 0;
+	for (k=0; k<fn->nehpad; k++)
+		anyspec |= fn->ehpads[k]->nehspecs != 0;
+	types = fn->nehty > 1 || anyspec;
+	fputs(T.apple ? "\t.section __TEXT,__gcc_except_tab\n"
+	                : "\t.section .gcc_except_table,\"a\",@progbits\n", f);
+	/* Mach-O: a non-local symbol at the table's start, as clang's GCC_except_tableN. Without it the assembler resolves
+	   the LSDA pointers of a later function in the object wrongly (into the previous table, 24 bytes early). */
+	if (T.apple)
+		fprintf(f, "\t.p2align 2, 0x0\nGCC_except_table%u:\n", ehcur);
+	else
+		fputs("\t.p2align 2\n", f);
+	fprintf(f,
+		"%sEHL%u:\n"
+		"\t.byte 0xff\n",         /* no LPStart: the pads are offsets from the function */
+		L, ehcur
+	);
+	if (types)
+		fprintf(f,
+			"\t.byte 0x9b\n"   /* types: DW_EH_PE_indirect | pcrel | sdata4 (DW.ref, or the GOT entry on Mach-O) */
+			"\t.uleb128 %sEHTT%u-%sEHTTb%u\n"
+			"%sEHTTb%u:\n",
+			L, ehcur, L, ehcur, L, ehcur
+		);
+	else
+		fputs("\t.byte 0xff\n", f);
+	fprintf(f,
+		"\t.byte 0x01\n"          /* call sites: uleb128 */
+		"\t.uleb128 %sEHCTe%u-%sEHCTb%u\n"
+		"%sEHCTb%u:\n",
+		L, ehcur, L, ehcur, L, ehcur
+	);
+	for (k=0; k<nehcsv; k++) {
+		c = ehcsv[k];
+		lp = ehcslp[k];
+		fprintf(f,
+			"\t.uleb128 %sEHcsb%u-%sEHfs%u\n"
+			"\t.uleb128 %sEHcse%u-%sEHcsb%u\n",
+			L, c, L, ehcur, L, ehcsve[k], L, c
+		);
+		if (!lp)
+			fputs("\t.uleb128 0\n\t.uleb128 0\n", f);
+		else if (!lp->nehact && !ehpadspec(fn, lp))
+			fprintf(f, "\t.uleb128 %sEHp%u_%u-%sEHfs%u\n\t.uleb128 0\n", L, ehcur, lp->id, L, ehcur);
+		else
+			fprintf(f,
+				"\t.uleb128 %sEHp%u_%u-%sEHfs%u\n"
+				"\t.uleb128 %sEHA%u_%u-%sEHAT%u+1\n",
+				L, ehcur, lp->id, L, ehcur, L, ehcur, lp->id, L, ehcur
+			);
+	}
+	/* the action table: for each pad with catch clauses, one record per clause (its type id, then the offset to the
+	   next record, 1 as it follows), and a cleanup record (filter 0) last when the pad also runs cleanups */
+	fprintf(f, "%sEHCTe%u:\n%sEHAT%u:\n", L, ehcur, L, ehcur);
+	for (k=0; k<fn->nehpad; k++) {
+		lp = fn->ehpads[k];
+		if (!lp->nehact && !ehpadspec(fn, lp))
+			continue;
+		fprintf(f, "%sEHA%u_%u:\n", L, ehcur, lp->id);
+		/* the records in order: the clauses, and the filters (-K: the pad's list K, at its place in the chain), the
+		   function's filter when the pad has no list of its own, then the cleanup. Each record is two bytes: its next
+		   offset is 1 when another record follows */
+		nrec = lp->nehact + (lp->nehspecs == 0 && fn->nehspec ? 1 : 0) + (lp->ehclean ? 1 : 0);
+		rec = 0;
+		for (t=0; t<lp->nehact; t++) {
+			if (lp->ehact[t] < 0)   /* the filter is the negative of its list's offset after EHTT, less 1 */
+				fprintf(f, "\t.sleb128 %sEHTT%u-%sEHSP%u_%u_%d-1\n", L, ehcur, L, ehcur, lp->id, -lp->ehact[t]);
+			else
+				fprintf(f, "\t.sleb128 %d\n", lp->ehact[t]);
+			fprintf(f, "\t.sleb128 %d\n", ++rec < nrec ? 1 : 0);
+		}
+		if (lp->nehspecs == 0 && fn->nehspec) {   /* the function's list is at offset 0: -1 */
+			fputs("\t.sleb128 -1\n", f);
+			fprintf(f, "\t.sleb128 %d\n", ++rec < nrec ? 1 : 0);
+		}
+		if (lp->ehclean)
+			fputs("\t.sleb128 0\n\t.sleb128 0\n", f);
+	}
+	/* the types table, last entry first: type id N is the N-th entry before EHTT */
+	if (types) {
+		fputs("\t.p2align 2\n", f);
+		for (t=fn->nehty-1; t>=1; t--)
+			if (!fn->ehty[t])
+				fputs("\t.long 0\n", f);
+			else if (T.apple)   /* the typeinfo's GOT entry, relative to the entry (as clang's) */
+				fprintf(f, "%sEHTY%u_%u:\n\t.long %s%s@GOT-%sEHTY%u_%u\n",
+					L, ehcur, t, T.assym, fn->ehty[t], L, ehcur, t);
+			else
+				fprintf(f, "\t.long DW.ref.%s-.\n", fn->ehty[t]);
+		fprintf(f, "%sEHTT%u:\n", L, ehcur);
+		/* the exception specification lists: their type ids, 0 at the end; the function's, then each pad's own */
+		if (fn->nehspec) {
+			for (t=0; t<fn->nehspec; t++)
+				fprintf(f, "\t.uleb128 %d\n", fn->ehspec[t]);
+			fputs("\t.uleb128 0\n", f);
+		}
+		for (k=0; k<fn->nehpad; k++) {
+			lp = fn->ehpads[k];
+			for (j=0; j<lp->nehspecs; j++) {
+				fprintf(f, "%sEHSP%u_%u_%u:\n", L, ehcur, lp->id, j+1);
+				for (t=0; t<lp->ehspecs[j].n; t++)
+					fprintf(f, "\t.uleb128 %d\n", lp->ehspecs[j].ids[t]);
+				fputs("\t.uleb128 0\n", f);
+			}
+		}
+	}
+	fputs("\t.text\n", f);
+	ehdwref("__gxx_personality_v0", f);
+	for (t=1; t<fn->nehty; t++)
+		if (fn->ehty[t])
+			ehdwref(fn->ehty[t], f);
+}
+
+void
+ehfnend(Fn *fn, FILE *f)
+{
+	static int persdef;   /* the personality's DW.ref, defined once per file (as gcc does) */
+	uint k, c;
+
+	if (ehtabon) {
+		ehtabend(fn, f);
+		ehtabon = 0;
+		return;
+	}
+	if (!fn->eh_lp)
+		return;
+	fprintf(f,
+		"\t.section .gcc_except_table,\"a\",@progbits\n"
+		"\t.p2align 2\n"
+		"%sEHL%u:\n"
+		"\t.byte 0xff\n"          /* no LPStart: the pads are offsets from the function */
+		"\t.byte 0xff\n"          /* no types table: no catch clauses */
+		"\t.byte 0x01\n"          /* call sites: uleb128 */
+		"\t.uleb128 %sEHCTe%u-%sEHCTb%u\n"
+		"%sEHCTb%u:\n",
+		T.asloc, ehcur, T.asloc, ehcur, T.asloc, ehcur
+	);
+	for (k=0; k<nehcsv; k++) {
+		c = ehcsv[k];
+		fprintf(f,
+			"\t.uleb128 %sEHcsb%u-%sEHfs%u\n"
+			"\t.uleb128 %sEHcse%u-%sEHcsb%u\n"
+			"\t.uleb128 %sEHlp%u-%sEHfs%u\n"
+			"\t.uleb128 0\n",
+			T.asloc, c, T.asloc, ehcur, T.asloc, ehcsve[k], T.asloc, c, T.asloc, ehcur, T.asloc, ehcur
+		);
+	}
+	fprintf(f, "%sEHCTe%u:\n\t.text\n", T.asloc, ehcur);
+	if (persdef)
+		return;
+	persdef = 1;
+	fprintf(f,
+		"\t.hidden DW.ref.__gcc_personality_v0\n"
+		"\t.weak DW.ref.__gcc_personality_v0\n"
+		"\t.section .data.rel.local.DW.ref.__gcc_personality_v0,\"awG\",@progbits,DW.ref.__gcc_personality_v0,comdat\n"
+		"\t.p2align %d\n"
+		"\t.type DW.ref.__gcc_personality_v0, @object\n"
+		"\t.size DW.ref.__gcc_personality_v0, %d\n"
+		"DW.ref.__gcc_personality_v0:\n"
+		"\t.%s __gcc_personality_v0\n"
+		"\t.text\n",
+		T.ptr32 ? 2 : 3, T.ptr32 ? 4 : 8, T.ptr32 ? "long" : "quad"
+	);
 }
 
 void
@@ -71,7 +479,34 @@ emitdat(Dat *d, FILE *f)
 		[DL] = {"\t.quad", -1L},
 	};
 	static int64_t zero;
-	char *p;
+	/* T.emutls: the thread-local object NAME is the initial value
+	 * __emutls_t.NAME and the control __emutls_v.NAME: size,
+	 * alignment, the runtime's word, the initial value */
+	static char *tls;
+	static Lnk tlslnk, tplnk;
+	static uint ntls;
+	char *p, *name;
+	Lnk *lnk;
+
+	lnk = d->lnk;
+	if (T.emutls && d->type == DStart && d->lnk->thread) {
+		tlslnk = *d->lnk;
+		tls = malloc(strlen(d->name) + 1);
+		if (!tls)
+			die("out of memory");
+		strcpy(tls, d->name);
+	}
+	name = d->name;
+	if (tls) {
+		tplnk = tlslnk;
+		tplnk.thread = 0;
+		tplnk.export = 0;
+		tplnk.common = 0;
+		tplnk.sec = 0;
+		d->lnk = &tplnk;
+		p = tls[0] == '"' ? tls+1 : tls;
+		d->name = strf(PFn, "%s__emutls_t.%s", tls[0] == '"' ? "\"" : "", p);
+	}
 
 	switch (d->type) {
 	case DStart:
@@ -91,6 +526,32 @@ emitdat(Dat *d, FILE *f)
 		else if (zero != -1) {
 			emitlnk(d->name, d->lnk, SecBss, f);
 			fprintf(f, "\t.fill %"PRId64",1,0\n", zero);
+		}
+		/* ELF symbol type and size, as gcc writes them for an object (nfcxx: the Linux kernel's build compares them) */
+		if (!d->lnk->common && !T.apple) {
+			p = d->name[0] == '"' ? "" : T.assym;
+			fprintf(f, ".type %s%s, @object\n", p, d->name);
+			if (zero != -1)
+				fprintf(f, ".size %s%s, %"PRId64"\n", p, d->name, zero);
+			else
+				fprintf(f, ".size %s%s, .-%s%s\n", p, d->name, p, d->name);
+		}
+		if (tls) {
+			int al = tlslnk.align ? tlslnk.align : 8;
+			char *q = tls[0] == '"' ? "\"" : "";
+
+			p = tls[0] == '"' ? tls+1 : tls;
+			fprintf(f, ".LtlsE%u:\n\t.data\n\t.balign 4\n", ntls);
+			if (tlslnk.export)
+				fprintf(f, "\t.globl %s__emutls_v.%s\n", q, p);
+			fprintf(f, "%s__emutls_v.%s:\n", q, p);
+			fprintf(f, "\t.int .LtlsE%u - %s\n", ntls++, d->name);
+			fprintf(f, "\t.int %d\n\t.int 0\n\t.int %s\n",
+				al, d->name);
+			fprintf(f, ".type %s__emutls_v.%s, @object\n", q, p);
+			fprintf(f, ".size %s__emutls_v.%s, 16\n", q, p);
+			free(tls);
+			tls = 0;
 		}
 		break;
 	case DZ:
@@ -124,6 +585,9 @@ emitdat(Dat *d, FILE *f)
 		}
 		break;
 	}
+	/* the parser reuses d */
+	d->name = name;
+	d->lnk = lnk;
 }
 
 typedef struct Asmbits Asmbits;

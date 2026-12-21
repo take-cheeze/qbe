@@ -118,7 +118,7 @@ load(Slice sl, bits msk, Loc *l)
 {
 	Alias *a;
 	Ref r, r1;
-	int ld, cls, all;
+	int ld, cls, all, off;
 	Con c;
 
 	ld = (int[]){
@@ -135,7 +135,13 @@ load(Slice sl, bits msk, Loc *l)
 	r = sl.ref;
 	/* sl.ref might not be live here,
 	 * but its alias base ref will be
-	 * (see killsl() below) */
+	 * (see killsl() below). sl.off is
+	 * the offset of the slice from sl.ref
+	 * (rebase() moves the offset of a
+	 * tmp's alias into it), so the address
+	 * is sl.ref plus that offset plus the
+	 * alias offset of sl.ref, if any */
+	off = sl.off;
 	if (rtype(r) == RTmp) {
 		a = &curf->tmp[r.val].alias;
 		switch (a->type) {
@@ -145,20 +151,27 @@ load(Slice sl, bits msk, Loc *l)
 		case AEsc:
 		case AUnk:
 			r = TMP(a->base);
-			if (!a->offset)
+			off += a->offset;
+			if (!off)
 				break;
-			r1 = getcon(a->offset, curf);
-			r = iins(Kl, Oadd, r, r1, l);
+			r1 = getcon(off, curf);
+			r = iins(Kptr, Oadd, r, r1, l);
 			break;
 		case ACon:
 		case ASym:
 			memset(&c, 0, sizeof c);
 			c.type = CAddr;
 			c.sym = a->u.sym;
-			c.bits.i = a->offset;
+			c.bits.i = a->offset + off;
 			r = newcon(&c, curf);
 			break;
 		}
+	} else if (off) {
+		if (rtype(r) != RCon)
+			die("unreachable");
+		c = curf->con[r.val];
+		c.bits.i += off;
+		r = newcon(&c, curf);
 	}
 	r = iins(cls, ld, r, R, l);
 	if (!all)
@@ -251,7 +264,8 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	while (i > b->ins) {
 		--i;
 		if (killsl(i->to, sl)
-		|| (i->op == Ocall && escapes(sl.ref, curf)))
+		|| (i->op == Ocall && escapes(sl.ref, curf))
+		|| i->op == Oxadd || i->op == Ocmpxchg1)  /* a locked add or compare-exchange writes memory: its address is not known here */
 			goto Load;
 		ld = isload(i->op);
 		if (ld) {
@@ -301,7 +315,9 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 			if ((msk1 & msk) == 0)
 				continue;
 			if (i->op == Oblit0) {
-				r = def(sl1, MASK(sz), b, i, il);
+				l = *il;
+				l.type = LNoLoad;
+				r = def(sl1, MASK(sz), b, i, &l);
 				if (req(r, R))
 					goto Load;
 			}
@@ -361,7 +377,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 		bp = b->pred[0];
 		assert(bp->loop >= il->blk->loop);
 		l = *il;
-		if (bp->s2)
+		if (multisucc(bp))
 			l.type = LNoLoad;
 		r1 = def(sl, msk, bp, 0, &l);
 		if (req(r1, R))
@@ -384,7 +400,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	p->blk = vnew(p->narg, sizeof p->blk[0], PFn);
 	for (np=0; np<b->npred; ++np) {
 		bp = b->pred[np];
-		if (!bp->s2
+		if (!multisucc(bp)
 		&& il->type != LNoLoad
 		&& bp->loop < il->blk->loop)
 			l.type = LLoad;
@@ -423,6 +439,34 @@ icmp(const void *pa, const void *pb)
 	if ((c = a->off - b->off))
 		return c;
 	return a->num - b->num;
+}
+
+/* a load whose value is a constant (a stored constant, forwarded): the extension
+ * is folded here, since no later pass folds it, and an extension of an immediate
+ * is not an instruction the backend can encode */
+static int
+loadconst(Ins *i)
+{
+	Con *c;
+	int64_t v;
+	int sz, sgn;
+
+	if (rtype(i->arg[1]) != RCon)
+		return 0;
+	c = &curf->con[i->arg[1].val];
+	if (c->type != CBits)
+		return 0;
+	sz = loadsz(i);
+	sgn = i->op == Oloadsb || i->op == Oloadsh || i->op == Oloadsw;
+	v = c->bits.i & MASK(sz);
+	if (sgn && sz < 8 && (v & BIT(8*sz-1)))
+		v |= ~MASK(sz);
+	if (i->cls == Kw)
+		v = (uint32_t)v;
+	i->op = Ocopy;
+	i->arg[0] = getcon(v, curf);
+	i->arg[1] = R;
+	return 1;
 }
 
 /* require rpo ssa alias */
@@ -471,7 +515,8 @@ loadopt(Fn *fn)
 					break;
 				i = &b->ins[ni++];
 				if (isload(i->op)
-				&& !req(i->arg[1], R)) {
+				&& !req(i->arg[1], R)
+				&& !loadconst(i)) {
 					ext = Oextsb + i->op - Oloadsb;
 					switch (i->op) {
 					default:

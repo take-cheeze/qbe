@@ -100,6 +100,7 @@ static int ntmp;  /* current # of temps (for limit) */
 static int locs;  /* stack size used by locals */
 static int slot4; /* next slot of 4 bytes */
 static int slot8; /* ditto, 8 bytes */
+static int wideslot; /* the function has 256-bit vectors: a Kd slot is 32 bytes */
 static BSet mask[2][1]; /* class masks */
 
 static int
@@ -136,7 +137,16 @@ slot(int t)
 		 *
 		 * invariant: slot4 <= slot8
 		 */
-		if (KWIDE(tmp[t].cls)) {
+		if (tmp[t].cls == Kd) {
+			/* 16 bytes for every double: a vector (vec.c) is spilled whole, and an xmm copy of a
+			 * slot moves 16 bytes (amd64 emit); a scalar double uses the first 8 */
+			/* 32 bytes in a function with 256-bit vectors (vec.c -Y): every copy of a vector moves 32 */
+			int n = wideslot ? 8 : 4;
+			s = slot8;
+			if (slot4 == slot8)
+				slot4 += n;
+			slot8 += n;
+		} else if (KWIDE(tmp[t].cls)) {
 			s = slot8;
 			if (slot4 == slot8)
 				slot4 += 2;
@@ -232,14 +242,39 @@ reloads(BSet *u, BSet *v)
 
 	for (t=Tmp0; bsiter(u, &t); t++)
 		if (!bshas(v, t))
-			emit(Oload, tmp[t].cls, TMP(t), slot(t), R);
+			emit(tmp[t].vec == 2 ? Ovecload256 : tmp[t].vec ? Ovecload : Oload, tmp[t].cls, TMP(t), slot(t), R);
+}
+
+/* exception tables (nfcxx): no register survives the unwind into a landing pad (the unwinder restores only the
+ * callee-saved ones, and only those the call's frame saved); the temporaries live into it are loaded from their
+ * slots at its entry, and their definitions store them there. The pads come first in the walk of spill() (fillrpo
+ * numbers them last), so the slots exist before the definitions are seen. */
+static void
+padreload(BSet *v, BSet *w, Blk *b, Ins *lead)
+{
+	Ins *i;
+	uint j;
+
+	/* w: the temporaries the leading copies define (they are the pad's own, live from there on); the others are
+	 * live-ins */
+	bszero(w);
+	for (i=b->ins; i<lead; i++)
+		if (rtype(i->to) == RTmp && i->to.val >= Tmp0)
+			bsset(w, i->to.val);
+	reloads(v, w);
+	for (j=1; j<v->nt; j++)
+		v->t[j] &= w->t[j];
 }
 
 static void
 store(Ref r, int s)
 {
-	if (s != -1)
-		emit(Ostorew + tmp[r.val].cls, 0, R, r, SLOT(s));
+	if (s != -1) {
+		if (tmp[r.val].vec)
+			emit(tmp[r.val].vec == 2 ? Ovecstore256 : Ovecstore, Kw, R, r, SLOT(s));
+		else
+			emit(Ostorew + tmp[r.val].cls, 0, R, r, SLOT(s));
+	}
 }
 
 static int
@@ -271,10 +306,15 @@ dopm(Blk *b, Ins *i, BSet *v)
 	do {
 		i--;
 		t = i->to.val;
-		if (!req(i->to, R))
-		if (bshas(v, t)) {
-			bsclr(v, t);
-			store(i->to, tmp[t].slot);
+		if (!req(i->to, R)) {
+			if (bshas(v, t)) {
+				bsclr(v, t);
+				store(i->to, tmp[t].slot);
+			} else if (b->ehpad)
+				/* a landing pad's leading copy whose destination is spilled (live in its slot, not in a
+				 * register: an ehptr that only a phi of the shared pad code reads, nfcxx) is stored there
+				 * too; elsewhere a dead copy needs no register */
+				store(i->to, tmp[t].slot);
 		}
 		bsset(v, i->arg[0].val);
 	} while (i != b->ins && regcpy(i-1));
@@ -326,10 +366,10 @@ void
 spill(Fn *fn)
 {
 	Blk *b, *s1, *s2, *hd, **bp;
-	int j, l, t, k, lvarg[2];
+	int j, l, t, k, lvarg[2], reloaded;
 	uint n;
 	BSet u[1], v[1], w[1];
-	Ins *i;
+	Ins *i, *lead;
 	Phi *p;
 	Mem *m;
 	bits r;
@@ -344,6 +384,7 @@ spill(Fn *fn)
 	locs = fn->slot;
 	slot4 = 0;
 	slot8 = 0;
+	wideslot = fn->widevec;
 	for (t=0; t<ntmp; t++) {
 		k = 0;
 		if (t >= T.fpr0 && t < T.fpr0 + T.nfpr)
@@ -369,7 +410,10 @@ spill(Fn *fn)
 		if (s2 && s2->id <= b->id)
 		if (!hd || s2->id >= hd->id)
 			hd = s2;
-		if (hd) {
+		/* a table whose default is a back edge: the branch below
+		 * only counts s1 and s2 and ran out of registers (csky;
+		 * amd64 keeps its code as it was) */
+		if (hd && !(T.ptr32 && b->jmp.type == Jjtab)) {
 			/* back-edge */
 			bszero(v);
 			hd->gen->t[0] |= T.rglob; /* don't spill registers */
@@ -389,6 +433,18 @@ spill(Fn *fn)
 					limit(u, n, 0);
 				bsunion(v, u);
 			}
+		} else if (b->jmp.type == Jjtab) {
+			/* a jump table (nfcxx): the registers of its targets merge as for a branch; one register is kept for the
+			 * index, which the dispatch overwrites (amd64 isel copies the index into a temporary of its own) */
+			bszero(v);
+			for (k=0; k<nsuccslot(b); k++) {
+				Blk *sj = *succslot(b, k);
+				if (!sj)
+					continue;
+				liveon(w, b, sj);
+				merge(v, b, w, sj);
+			}
+			limit2(v, 1, 0, NULL);
 		} else if (s1) {
 			/* avoid reloading temporaries
 			 * in the middle of loops */
@@ -403,6 +459,10 @@ spill(Fn *fn)
 			limit2(v, 0, 0, w);
 		} else {
 			bscopy(v, b->out);
+			/* exception tables (nfcxx): a block without successors whose calls unwind to a pad has the pad's live-ins
+			 * in its out set; the pad loads them from their slots (below), so they need no register here */
+			if (b->ehmode == EhPad)
+				limit2(v, 0, 0, NULL);
 			if (rtype(b->jmp.arg) == RCall)
 				v->t[0] |= T.retregs(b->jmp.arg, 0);
 		}
@@ -410,9 +470,11 @@ spill(Fn *fn)
 			t = b->jmp.arg.val;
 			assert(KBASE(tmp[t].cls) == 0);
 			bsset(v, t);
-			limit2(v, 0, 0, NULL);
-			if (!bshas(v, t))
-				b->jmp.arg = slot(t);
+			if (b->jmp.type != Jjtab) {
+				limit2(v, 0, 0, NULL);
+				if (!bshas(v, t))
+					b->jmp.arg = slot(t);
+			}
 		}
 		for (t=Tmp0; bsiter(b->out, &t); t++)
 			if (!bshas(v, t))
@@ -421,8 +483,19 @@ spill(Fn *fn)
 
 		/* 2. process the block instructions */
 		curi = &insb[NIns];
+		/* a landing pad: its leading copies of the unwinder's registers (ehptr, ehsel) come first; the reloads of
+		 * its live-in temporaries go right after them (padreload, below) */
+		lead = b->ins;
+		if (b->ehpad)
+			while (lead < &b->ins[b->nins] && regcpy(lead))
+				lead++;
+		reloaded = !b->ehpad;
 		for (i=&b->ins[b->nins]; i!=b->ins;) {
 			i--;
+			if (!reloaded && i < lead) {
+				padreload(v, w, b, lead);
+				reloaded = 1;
+			}
 			if (regcpy(i)) {
 				i = dopm(b, i, v);
 				continue;
@@ -495,8 +568,12 @@ spill(Fn *fn)
 			if (r)
 				sethint(v, r);
 		}
+		if (!reloaded)
+			padreload(v, w, b, lead);
 		if (b == fn->start)
 			assert(v->t[0] == (T.rglob | fn->reg));
+		else if (b->ehpad)
+			assert((v->t[0] & T.rglob) == T.rglob);   /* and the unwinder's registers its leading copies read */
 		else
 			assert(v->t[0] == T.rglob);
 

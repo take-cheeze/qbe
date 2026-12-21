@@ -1,31 +1,114 @@
 #include "all.h"
 
+/* Copies larger than this are a call to memmove. Expanded, each 8-byte word costs three temporaries, and the
+ * liveness and spill sets are sized by the temporaries of the function: a 512 KB copy (the [u8; N] results of
+ * the hex crate) made 196k temporaries in four blocks, and QBE ran out of memory. */
+#define BLITMAX 128
+
+/* T.strict: the temporaries known to hold word aligned addresses,
+ * the fixed allocations and the word offsets from them */
+static char *walign;
+static int nwalign;
+
+static int
+isaligned(Ref r)
+{
+	return rtype(r) == RTmp && r.val < (uint)nwalign && walign[r.val];
+}
+
+static void
+fillwalign(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+	int64_t v;
+	uint n;
+
+	nwalign = fn->ntmp;
+	walign = vnew(nwalign, 1, PFn);
+	memset(walign, 0, nwalign);
+	for (n=0; n<fn->nblk; n++) {
+		b = fn->rpo[n];
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (rtype(i->to) != RTmp)
+				continue;
+			if (isalloc(i->op) || (i->op == Oaddr && rtype(i->arg[0]) == RSlot)
+			|| (i->op == Ocopy && isaligned(i->arg[0]))
+			|| (i->op == Oadd && isaligned(i->arg[0])
+			 && isconbits(fn, i->arg[1], &v) && (v & 3) == 0))
+				walign[i->to.val] = 1;
+		}
+	}
+}
+
 static void
 blit(Ref sd[2], int sz, Fn *fn)
 {
-	struct { int st, ld, cls, size; } *p, tbl[] = {
+	struct { int st, ld, cls, size; } *p, *q, tbl[] = {
 		{ Ostorel, Oload,   Kl, 8 },
 		{ Ostorew, Oload,   Kw, 4 },
 		{ Ostoreh, Oloaduh, Kw, 2 },
 		{ Ostoreb, Oloadub, Kw, 1 }
 	};
+	Con c;
 	Ref r, r1, ro;
 	int off, fwd, n;
 
 	fwd = sz >= 0;
 	sz = abs(sz);
+	if (sz > BLITMAX && T.blitcall) {
+		/* A call to memmove, not memcpy: sz is negative for an overlapping backward copy, and memmove covers both.
+		 * The arguments go in the first three integer argument registers (CALL: ni = 3 in bits 4 to 7, and the
+		 * result register bit 0, as selcall gives a void call). The copy from the result register right after the
+		 * call is what spill looks for to know the argument registers are live over the call. emit() fills the
+		 * block backwards, so the copies are emitted last to first. */
+		memset(&c, 0, sizeof c);
+		c.type = CAddr;
+		c.sym.id = intern("memmove");
+		r = newtmp("blt", Kptr, fn);
+		emit(Ocopy, Kw, R, TMP(T.gpr0), R);
+		emit(Ocall, Kw, R, newcon(&c, fn), CALL(3 << 4 | 1));
+		emit(Ocopy, Kptr, TMP(T.rsave[2]), r, R);
+		emit(Ocopy, Kptr, TMP(T.rsave[1]), sd[0], R);
+		emit(Ocopy, Kptr, TMP(T.rsave[0]), sd[1], R);
+		emit(Ocopy, Kptr, r, getcon(sz, fn), R);
+		fn->leaf = 0;
+		return;
+	}
 	off = fwd ? sz : 0;
-	for (p=tbl; sz; p++)
+	/* a 32-bit target copies by words: it has no l class */
+	p = T.ptr32 ? tbl+1 : tbl;
+	if (T.strict && !(isaligned(sd[0]) && isaligned(sd[1])))
+		p = tbl+3;
+	/* a strict target copying forwards from the top takes the odd
+	 * bytes at the end first, so that each word is at a multiple of
+	 * its size */
+	if (T.strict && fwd && p != tbl+3)
+		for (n=1; n<=2; n*=2)
+			if (sz & n) {
+				q = n == 1 ? tbl+3 : tbl+2;
+				off -= n;
+				sz -= n;
+				r = newtmp("blt", q->cls, fn);
+				r1 = newtmp("blt", Kptr, fn);
+				ro = getcon(off, fn);
+				emit(q->st, 0, R, r, r1);
+				emit(Oadd, Kptr, r1, sd[1], ro);
+				r1 = newtmp("blt", Kptr, fn);
+				emit(q->ld, q->cls, r, r1, R);
+				emit(Oadd, Kptr, r1, sd[0], ro);
+			}
+	for (; sz; p++)
 		for (n=p->size; sz>=n; sz-=n) {
 			off -= fwd ? n : 0;
-			r = newtmp("blt", Kl, fn);
-			r1 = newtmp("blt", Kl, fn);
+			r = newtmp("blt", p->cls, fn);
+			r1 = newtmp("blt", Kptr, fn);
 			ro = getcon(off, fn);
 			emit(p->st, 0, R, r, r1);
-			emit(Oadd, Kl, r1, sd[1], ro);
-			r1 = newtmp("blt", Kl, fn);
+			emit(Oadd, Kptr, r1, sd[1], ro);
+			r1 = newtmp("blt", Kptr, fn);
 			emit(p->ld, p->cls, r, r1, R);
-			emit(Oadd, Kl, r1, sd[0], ro);
+			emit(Oadd, Kptr, r1, sd[0], ro);
 			off += fwd ? 0 : n;
 		}
 }
@@ -112,6 +195,8 @@ simpl(Fn *fn)
 	Ins *i;
 	int new;
 
+	if (T.strict)
+		fillwalign(fn);
 	for (b=fn->start; b; b=b->link) {
 		new = 0;
 		for (i=&b->ins[b->nins]; i!=b->ins;) {

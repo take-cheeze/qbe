@@ -63,6 +63,14 @@ struct Target {
 	char asloc[4];
 	char assym[4];
 	uint cansel:1;
+	uint blitcall:1; /* a large block copy is a call to memmove: the target's argregs and CALL encoding are the sysv ones */
+	uint strict:1;   /* loads and stores must be aligned (csky): a blit copies bytes unless both ends are known aligned */
+	uint keephint:1; /* rega: what a temporary avoids overrides its register hint (csky) */
+	uint emutls:1;   /* thread-local data is an emulated TLS object, as gcc's on a target without TLS */
+	uint align4:1;   /* aggregate members of 8 bytes are only aligned on 4 (csky ABI) */
+	uint ptr32:1;    /* pointers are 32-bit, of class w (i386); the IL's memory operands are then w */
+	uint regparm:2;  /* i386: the first integer arguments go in eax, edx, ecx (gcc's -mregparm) */
+	uint machtab:1;  /* Mach-O exception tables: CFI for every non-leaf function, the LSDA in __gcc_except_tab (arm64 Apple) */
 };
 
 #define BIT(n) ((bits)1 << (n))
@@ -164,7 +172,7 @@ enum J {
 	X(jfisle) X(jfislt) X(jfiuge) X(jfiugt) \
 	X(jfiule) X(jfiult) X(jffeq)  X(jffge)  \
 	X(jffgt)  X(jffle)  X(jfflt)  X(jffne)  \
-	X(jffo)   X(jffuo)  X(hlt)
+	X(jffo)   X(jffuo)  X(hlt)      X(jtab)
 #define X(j) J##j,
 	JMPS(X)
 #undef X
@@ -209,9 +217,11 @@ enum {
 	Kw,
 	Kl,
 	Ks,
-	Kd
+	Kd,
+	Km = 10, /* memory pointer in optab[].argcls: Kptr (argcls() resolves it) */
 };
 
+#define Kptr (T.ptr32 ? Kw : Kl) /* the class of a pointer */
 #define KWIDE(k) ((k)&1)
 #define KBASE(k) ((k)>>1)
 
@@ -247,6 +257,11 @@ struct Phi {
 	Phi *link;
 };
 
+struct ehlist {   /* nfcxx: a dynamic exception specification's type ids (ehspecpad), 0-terminated in the table */
+	int *ids;
+	uint n;
+};
+
 struct Blk {
 	Phi *phi;
 	Ins *ins;
@@ -257,10 +272,15 @@ struct Blk {
 	} jmp;
 	Blk *s1;
 	Blk *s2;
+	/* jtab (nfcxx): an index in jmp.arg selects tab[index] when it is below ntab; otherwise s1 (the default). s2 is 0. */
+	Blk **tab;
+	uint ntab;
+	int keep;	/* nfcxx: a jtab target, reached only through its table: simpljmp must not remove it */
 	Blk *link;
 
 	uint id;
 	uint visit;
+	char tail;	/* amd64: the block's call is a tail call (sysv.c, tailcallok) */
 
 	Blk *idom;
 	Blk *dom, *dlink;
@@ -274,6 +294,27 @@ struct Blk {
 	int nlive[2];
 	int loop;
 	char *name;
+	/* Exception tables (nfcxx, the ehtype/ehpad/ehunwind directives; emit.c). ehmode says where an exception thrown
+	   by a call of this block goes: EhDefault (the function's default: through it, or std::terminate when it is
+	   ehnoexcept), EhPad (to the landing pad ehlp), EhTerm (std::terminate: no call site entry). A landing pad
+	   (ehpad) is entered by the unwinder; ehact are the type ids of its catch clauses, in order, and ehclean says
+	   that it also runs cleanups (the pad is entered even when no clause matches). */
+	Blk *ehlp;
+	char ehmode;
+	char ehpad;
+	char ehclean;
+	int *ehact;   /* a negative entry -K is the filter of the pad's K-th specification list (ehspecpad), in the chain there */
+	uint nehact;
+	/* ehspecpad (nfcxx): the pad's own dynamic exception specifications (1-based lists: ehspecpad @pad K ID...); each
+	   filter is in the action chain where its -K entry of ehact is, in place of the function's (Fn.ehspec) when the pad has none */
+	struct ehlist *ehspecs;
+	uint nehspecs;
+};
+
+enum {
+	EhDefault,
+	EhPad,
+	EhTerm,
 };
 
 struct Use {
@@ -361,6 +402,7 @@ struct Tmp {
 	} width;
 	int visit;
 	uint gcmbid;
+	uint vec:2; /* vec.c: a vector value (class Kd, held in an xmm register; spilled in a 16-byte slot), 1; or a 256-bit one (-Y: ymm, 32-byte slot), 2 */
 };
 
 struct Con {
@@ -391,13 +433,28 @@ struct Lnk {
 	char export;
 	char thread;
 	char common;
-	char align;
+	int align;
 	char *sec;
 	char *secf;
 };
 
 struct Fn {
+	int widevec;	/* vec.c: a 256-bit vector (Tmp.vec 2) is in use: the Kd slots are 32 bytes */
 	Blk *start;
+	Blk *eh_lp;  /* the landing pad (a block labeled eh.lp): unwound calls of the function enter it */
+	/* exception tables (nfcxx; Blk.ehmode): ehtab says the function uses them (an ehtype, ehpad, ehunwind or
+	   ehnoexcept directive); ehty[id] is the typeinfo symbol of type id (1-based), 0 for a catch-all clause;
+	   ehnoexc makes an exception that leaves a call without a landing pad call std::terminate */
+	char ehtab;
+	char ehnoexc;
+	char **ehty;
+	int *ehspec;  /* nfcxx: the type ids of a dynamic exception specification (ehspec) */
+	uint nehspec;
+	uint32_t *ehnothrow;  /* nfcxx: the interned names of the callees that let no exception out (ehnothrow) */
+	uint nehnothrow;
+	uint nehty;
+	Blk **ehpads;
+	uint nehpad;
 	Tmp *tmp;
 	Con *con;
 	Mem *mem;
@@ -470,6 +527,15 @@ struct Dat {
 /* main.c */
 extern Target T;
 extern char debug['Z'+1];
+extern int nofp;       /* -n (nfcxx): no floating-point registers in integer code (the Linux kernel's -mno-sse) */
+extern int nounwind;   /* -U (nfcxx): no unwind tables (CFI), the kernel's -fno-asynchronous-unwind-tables */
+extern int absaddr;    /* -A (nfcxx): global addresses are absolute immediates (gcc -mcmodel=kernel) */
+extern int pic;
+extern int vectorize;  /* -V (nfcxx): vectorize simple loops (vec.c; amd64_sysv, SSE) */
+extern int vecremarks;  /* -R (nfcxx): vectorizer remarks on stderr (vec.c) */
+extern int vecassoc;   /* -F: vectorize float reductions, which reassociates them (vec.c) */
+extern int veccost;   /* -C: vectorize even where the cost model says it is not profitable (vec.c) */
+extern int vecavx;     /* -Y: with -V, 256-bit (AVX2) vectors for simple int32 and float32 loops (vec.c; amd64_sysv, amd64_apple) */
 
 /* util.c */
 typedef enum {
@@ -499,6 +565,7 @@ void igroup(Blk *, Ins *, Ins **, Ins **);
 void emit(int, int, Ref, Ref, Ref);
 void emiti(Ins);
 void idup(Blk *, Ins *, ulong);
+void ehhoist(Fn *);
 Ins *icpy(Ins *, Ins *, ulong);
 int cmpop(int);
 int cmpwlneg(int);
@@ -514,6 +581,7 @@ Ref getcon(int64_t, Fn *);
 int addcon(Con *, Con *, int);
 int isconbits(Fn *fn, Ref r, int64_t *v);
 void salloc(Ref, Ref, Fn *);
+int stkalloc(Ins *, Ref, int, uint64_t, Fn *);
 void dumpts(BSet *, Tmp *, FILE *);
 void runmatch(uchar *, Num *, Ref, Ref *);
 void bsinit(BSet *, uint);
@@ -547,6 +615,11 @@ void elimsb(Fn *);
 
 /* cfg.c */
 Blk *newblk(void);
+/* successors (nfcxx): slot 0 is s1, slot 1 is s2, slots 2.. are the jtab table; a slot may be null */
+Blk **succslot(Blk *, uint);
+uint nsuccslot(Blk *);
+int hassucc(Blk *, Blk *);
+int multisucc(Blk *);
 void fillpreds(Fn *);
 void fillcfg(Fn *);
 void filldom(Fn *);
@@ -562,6 +635,7 @@ int reaches(Fn *, Blk *, Blk *);
 int reachesnotvia(Fn *, Blk *, Blk *, Blk *);
 int ifgraph(Blk *, Blk **, Blk **, Blk **);
 void simplcfg(Fn *);
+void jthread(Fn *);   /* jump threading of constant phi arguments (cfg.c, nfcxx) */
 
 /* mem.c */
 void promote(Fn *);
@@ -584,6 +658,9 @@ void filluse(Fn *);
 void ssa(Fn *);
 void ssacheck(Fn *);
 
+/* vec.c */
+void vec(Fn *);
+
 /* copy.c */
 void narrowpars(Fn *fn);
 Ref copyref(Fn *, Blk *, Ins *);
@@ -601,6 +678,10 @@ void gvn(Fn *);
 /* gcm.c */
 int pinned(Ins *);
 void gcm(Fn *);
+void licm(Fn *);
+void hoistcon(Fn *);   /* loop-invariant constants of selected code (licm.c, nfcxx) */
+void ivsr(Fn *);   /* loop strength reduction of addresses (licm.c, nfcxx) */
+void rotate(Fn *);   /* loop rotation (licm.c, nfcxx) */
 
 /* ifopt.c */
 void ifconvert(Fn *fn);
@@ -625,6 +706,11 @@ void emitdat(Dat *, FILE *);
 void emitdbgfile(char *, FILE *);
 void emitdbgloc(uint, uint, FILE *);
 int stashbits(bits, int);
+void ehfnbegin(Fn *, FILE *);
+int ehlpbegin(Fn *, Blk *, FILE *);
+void ehcsbegin(Fn *, Blk *, Ins *, FILE *);
+void ehcsend(Fn *, Blk *, Ins *, FILE *);
+void ehfnend(Fn *, FILE *);
 void elf_emitfnfin(char *, FILE *);
 void elf_emitfin(FILE *);
 void macho_emitfin(FILE *);

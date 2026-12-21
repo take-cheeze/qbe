@@ -10,7 +10,42 @@ newblk()
 	*b = z;
 	b->ins = vnew(0, sizeof b->ins[0], PFn);
 	b->pred = vnew(0, sizeof b->pred[0], PFn);
+	b->tab = vnew(0, sizeof b->tab[0], PFn);
 	return b;
+}
+
+Blk **
+succslot(Blk *b, uint k)
+{
+	if (k == 0)
+		return &b->s1;
+	if (k == 1)
+		return &b->s2;
+	return &b->tab[k-2];
+}
+
+uint
+nsuccslot(Blk *b)
+{
+	return 2 + b->ntab;
+}
+
+int
+hassucc(Blk *bp, Blk *b)
+{
+	uint k;
+
+	for (k=0; k<nsuccslot(bp); k++)
+		if (*succslot(bp, k) == b)
+			return 1;
+	return 0;
+}
+
+/* more than one successor: a jnz (s1 != s2) or a jtab */
+int
+multisucc(Blk *b)
+{
+	return b->s2 || b->ntab;
 }
 
 static void
@@ -26,7 +61,7 @@ fixphis(Fn *f)
 			for (n=n0=0; n<p->narg; n++) {
 				bp = p->blk[n];
 				if (bp->id != -1u)
-				if (bp->s1 == b || bp->s2 == b) {
+				if (hassucc(bp, b)) {
 					p->blk[n0] = bp;
 					p->arg[n0] = p->arg[n];
 					n0++;
@@ -57,6 +92,9 @@ fillpreds(Fn *f)
 			addpred(b, b->s1);
 		if (b->s2 && b->s2 != b->s1)
 			addpred(b, b->s2);
+		/* the jtab targets are distinct (the parser refuses a repeat), so each adds one predecessor */
+		for (uint k=2; k<nsuccslot(b); k++)
+			addpred(b, *succslot(b, k));
 	}
 }
 
@@ -76,6 +114,8 @@ porec(Blk *b, uint *npo)
 	}
 	porec(s1, npo);
 	porec(s2, npo);
+	for (uint k=2; k<nsuccslot(b); k++)
+		porec(*succslot(b, k), npo);
 	b->id = (*npo)++;
 }
 
@@ -87,6 +127,10 @@ fillrpo(Fn *f)
 	for (b=f->start; b; b=b->link)
 		b->id = -1u;
 	f->nblk = 0;
+	/* the landing pad first: the entry must keep the smallest RPO number, as the entry dominates every block (sdom) */
+	porec(f->eh_lp, &f->nblk);
+	for (uint k=0; k<f->nehpad; k++)
+		porec(f->ehpads[k], &f->nblk);
 	porec(f->start, &f->nblk);
 	vgrow(&f->rpo, f->nblk);
 	for (p=&f->start; (b=*p);) {
@@ -152,6 +196,10 @@ filldom(Fn *fn)
 		for (n=1; n<fn->nblk; n++) {
 			b = fn->rpo[n];
 			d = 0;
+			/* the landing pad (eh.lp) has no predecessors: the unwinder enters it. It uses only the entry block's values
+			 * (nfcxx), so the entry dominates it */
+			if (b == fn->eh_lp || b->ehpad)
+				d = fn->start;
 			for (p=0; p<b->npred; p++)
 				if (b->pred[p]->idom
 				||  b->pred[p] == fn->start)
@@ -217,6 +265,9 @@ fillfron(Fn *fn)
 		if (b->s2)
 			for (a=b; !sdom(a, b->s2); a=a->idom)
 				addfron(a, b->s2);
+		for (uint k=2; k<nsuccslot(b); k++)
+			for (a=b; !sdom(a, *succslot(b, k)); a=a->idom)
+				addfron(a, *succslot(b, k));
 	}
 }
 
@@ -321,6 +372,19 @@ uffind(Blk **pb, Blk **uf)
 		*pb = *pb1;
 	}
 }
+/* a block whose instructions are only source locations (dbgloc, nop): empty for the jump threading, so that a line
+   table (-g) does not change the code (nfcxx) */
+static int
+onlydbg(Blk *b)
+{
+	Ins *i;
+
+	for (i=b->ins; i<&b->ins[b->nins]; i++)
+		if (i->op != Odbgloc && i->op != Onop)
+			return 0;
+	return 1;
+}
+
 
 /* requires rpo and no phis, breaks cfg */
 void
@@ -336,11 +400,12 @@ simpljmp(Fn *fn)
 	uf = emalloc(fn->nblk * sizeof uf[0]);
 	for (b=fn->start; b; b=b->link) {
 		assert(!b->phi);
-		if (b->jmp.type == Jret0) {
+		/* a tail call (amd64/sysv.c) returns from its own block: its epilogue is there */
+		if (b->jmp.type == Jret0 && !b->tail) {
 			b->jmp.type = Jjmp;
 			b->s1 = ret;
 		}
-		if (b->nins == 0)
+		if (onlydbg(b) && !b->keep)
 		if (b->jmp.type == Jjmp) {
 			uffind(&b->s1, uf);
 			if (b->s1 != b)
@@ -352,6 +417,8 @@ simpljmp(Fn *fn)
 			uffind(&b->s1, uf);
 		if (b->s2)
 			uffind(&b->s2, uf);
+		for (uint k=2; k<nsuccslot(b); k++)
+			uffind(&b->tab[k-2], uf);
 		if (b->s1 && b->s1 == b->s2) {
 			b->jmp.type = Jjmp;
 			b->s2 = 0;
@@ -374,6 +441,9 @@ reachrec(Blk *b, Blk *to)
 		return 1;
 	if (reachrec(b->s2, to))
 		return 1;
+	for (uint k=2; k<nsuccslot(b); k++)
+		if (reachrec(*succslot(b, k), to))
+			return 1;
 
 	return 0;
 }
@@ -470,6 +540,20 @@ jmpnophi(Jmp *j)
 	return 1;
 }
 
+/* the calls of b2 may join b1: they unwind to the same place (exception tables, Blk.ehmode) */
+static int
+ehsame(Blk *b1, Blk *b2)
+{
+	Ins *i;
+
+	if (b1->ehmode == b2->ehmode && b1->ehlp == b2->ehlp)
+		return 1;
+	for (i=b2->ins; i<&b2->ins[b2->nins]; i++)
+		if (i->op == Ocall)
+			return 0;
+	return 1;
+}
+
 /* require cfg rpo, breaks use */
 void
 simplcfg(Fn *fn)
@@ -520,7 +604,10 @@ simplcfg(Fn *fn)
 			if (b->id == -1u)
 				continue;
 			j = &jmp[b->id];
-			if (j->type == Jjmp && j->s1->npred == 1) {
+			/* a jtab block or a kept target (its table holds the pointer) is not merged into its predecessor */
+			if (j->type == Jjmp && j->s1->npred == 1
+			&& jmp[j->s1->id].type != Jjtab && !j->s1->keep
+			&& ehsame(b, j->s1)) {
 				assert(!j->s1->phi);
 				addbins(&b->ins, &b->nins, j->s1);
 				empty[b->id] &= empty[j->s1->id];
@@ -564,4 +651,53 @@ simplcfg(Fn *fn)
 		fprintf(stderr, "\n> After CFG simplification:\n");
 		printfn(fn, stderr);
 	}
+}
+
+/* jump threading: a block that is only a phi and the jnz on it (its test is used nowhere else) is bypassed by each
+   predecessor p that jumps to it. p's own value is the test there: a constant selects the target directly, any other
+   value makes p's jump a jnz on that value with the block's two targets. The targets must have no phis. The block keeps
+   no predecessor and fillcfg prunes it. */
+void
+jthread(Fn *fn)
+{
+	Blk *j, *p, *t1, *t2, *t;
+	Phi *ph;
+	uint a, k, changed;
+	int64_t v;
+	int isc;
+
+	filluse(fn);
+	changed = 0;
+	for (j=fn->start; j; j=j->link) {
+		if (j->jmp.type != Jjnz || !j->phi || j->phi->link || !req(j->phi->to, j->jmp.arg))
+			continue;
+		if (!onlydbg(j) || fn->tmp[j->jmp.arg.val].nuse != 1)
+			continue;
+		t1 = j->s1;
+		t2 = j->s2;
+		if (t1 == j || t2 == j || t1->phi || t2->phi)
+			continue;
+		ph = j->phi;
+		/* the constants first (they need no test); a block left with no predecessor is pruned by fillcfg */
+		for (k=0; k<2; k++)
+		for (a=0; a<ph->narg; a++) {
+			p = ph->blk[a];
+			if (p->jmp.type != Jjmp || p->s1 != j || p->s2)
+				continue;
+			isc = rtype(ph->arg[a]) == RCon && fn->con[ph->arg[a].val].type == CBits;
+			if (k == 0 && isc) {
+				v = fn->con[ph->arg[a].val].bits.i;
+				p->s1 = v ? t1 : t2;
+			} else if (k == 1 && rtype(ph->arg[a]) == RTmp) {
+				p->jmp.type = Jjnz;
+				p->jmp.arg = ph->arg[a];
+				p->s1 = t1;
+				p->s2 = t2;
+			} else
+				continue;
+			changed = 1;
+		}
+	}
+	if (changed)
+		fillcfg(fn);
 }

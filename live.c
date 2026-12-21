@@ -19,6 +19,19 @@ liveon(BSet *v, Blk *b, Blk *s)
 			}
 }
 
+/* a block that makes a call: an unwinder can leave the call for the function's landing pad (fn->eh_lp), so the values the
+   pad uses are live across the call (in callee-saved registers or spilled, as with any value live across a call) */
+static int
+blkhascall(Blk *b)
+{
+	Ins *i;
+
+	for (i=b->ins; i!=&b->ins[b->nins]; i++)
+		if (i->op == Ocall)
+			return 1;
+	return 0;
+}
+
 static void
 bset(Ref r, Blk *b, int *nlv, Tmp *tmp)
 {
@@ -65,6 +78,21 @@ Again:
 			liveon(v, b, b->s2);
 			bsunion(b->out, v);
 		}
+		for (uint k=2; k<nsuccslot(b); k++) {
+			liveon(v, b, *succslot(b, k));
+			bsunion(b->out, v);
+		}
+		if (f->eh_lp && b != f->eh_lp && blkhascall(b)) {
+			liveon(v, b, f->eh_lp);
+			bsunion(b->out, v);
+		}
+		/* exception tables: a call of b can leave for the landing pad b->ehlp */
+		if (b->ehmode == EhPad && blkhascall(b)) {
+			liveon(v, b, b->ehlp);
+			/* the registers the pad reads first (ehptr, ehsel) are the unwinder's, not live across the calls */
+			v->t[0] &= T.rglob;
+			bsunion(b->out, v);
+		}
 		chg |= !bsequal(b->out, u);
 
 		memset(nlv, 0, sizeof nlv);
@@ -73,8 +101,11 @@ Again:
 		for (t=0; bsiter(b->in, &t); t++)
 			nlv[KBASE(f->tmp[t].cls)]++;
 		if (rtype(b->jmp.arg) == RCall) {
-			assert((int)bscount(b->in) == T.nrglob &&
-				b->in->t[0] == T.rglob);
+			/* a returning block with a call that unwinds to a
+			 * landing pad also has the pad's values live out */
+			assert(b->ehmode == EhPad || f->eh_lp
+				|| ((int)bscount(b->in) == T.nrglob &&
+				b->in->t[0] == T.rglob));
 			b->in->t[0] |= T.retregs(b->jmp.arg, nlv);
 		} else
 			bset(b->jmp.arg, b, nlv, f->tmp);

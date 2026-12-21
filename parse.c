@@ -11,7 +11,6 @@ enum {
 	K0,
 
 	Ke = -2, /* erroneous mode */
-	Km = Kl, /* memory pointer */
 };
 
 Op optab[NOp] = {
@@ -53,6 +52,14 @@ enum Token {
 	Tphi,
 	Tjmp,
 	Tjnz,
+	Tjtab,
+	Tehtype,
+	Tehpad,
+	Tehunwind,
+	Tehnoexc,
+	Tehspec,
+	Tehspecpad,
+	Tehnothrow,
 	Tret,
 	Thlt,
 	Texport,
@@ -113,6 +120,14 @@ static char *kwmap[Ntok] = {
 	[Tphi] = "phi",
 	[Tjmp] = "jmp",
 	[Tjnz] = "jnz",
+	[Tjtab] = "jtab",
+	[Tehtype] = "ehtype",
+	[Tehpad] = "ehpad",
+	[Tehunwind] = "ehunwind",
+	[Tehnoexc] = "ehnoexcept",
+	[Tehspec] = "ehspec",
+	[Tehspecpad] = "ehspecpad",
+	[Tehnothrow] = "ehnothrow",
 	[Tret] = "ret",
 	[Thlt] = "hlt",
 	[Texport] = "export",
@@ -145,8 +160,8 @@ enum {
 	TMask = 16383, /* for temps hash */
 	BMask = 8191, /* for blocks hash */
 
-	K = 11183273, /* found using tools/lexh.c */
-	M = 23,
+	K = 1386979559, /* collision free for the keywords, with ehtype/ehpad/ehunwind/ehnoexcept/ehspec/ehnothrow (nfcxx) */
+	M = 22,
 };
 
 static uchar lexh[1 << (32-M)];
@@ -457,6 +472,11 @@ parseref()
 			}
 			break;
 		}
+		/* local exec cannot go in a shared object: with -p,
+		 * a thread-local symbol of this file is reached by
+		 * initial exec, as an extern one */
+		if (pic && (c.sym.type & SThr))
+			c.sym.type |= SExt;
 		if (tok != Tglo)
 			return R;
 		/* fall through */
@@ -536,7 +556,9 @@ parserefl(int arg)
 			hasenv = 1;
 			env = 1;
 			next();
-			k = Kl;
+			if (T.ptr32 && strcmp(T.name, "csky") != 0)
+				err("environment arguments are not supported on %s", T.name);
+			k = T.ptr32 ? Kw : Kl;
 			break;
 		default:
 			env = 0;
@@ -555,9 +577,9 @@ parserefl(int arg)
 				*curi = (Ins){Opare, k, r, {R}};
 		else if (k == Kc)
 			if (arg)
-				*curi = (Ins){Oargc, Kl, R, {TYPE(ty), r}};
+				*curi = (Ins){Oargc, Kptr, R, {TYPE(ty), r}};
 			else
-				*curi = (Ins){Oparc, Kl, r, {TYPE(ty)}};
+				*curi = (Ins){Oparc, Kptr, r, {TYPE(ty)}};
 		else if (k >= Ksb)
 			if (arg)
 				*curi = (Ins){Oargsb+(k-Ksb), Kw, R, {r}};
@@ -639,6 +661,133 @@ parseline(PState ps)
 		err("label, instruction or jump expected");
 	case Trbrace:
 		return PEnd;
+	/* Exception tables (nfcxx; emit.c, all.h Blk.ehmode):
+	     ehtype ID $sym | ehtype ID 0   type ID (1-based) of the function's catch clauses: a typeinfo, 0 for catch (...)
+	     ehnoexcept                     an exception that leaves a call without a landing pad calls std::terminate
+	     ehspec ID...                   a dynamic exception specification (C++14 throw(T...)): the types it allows;
+	                                    every landing pad's action chain ends with its filter (a negative selector)
+	     ehpad CLEANUP ID...            this block is a landing pad: its action chain in order, and 1 when it also runs
+	                                    cleanups (it is entered even when no clause matches). An ID is a catch clause's type
+	                                    id, or -K: the filter of the pad's list K (ehspecpad) at that place of the chain
+	     ehunwind @pad | ehunwind 0     the calls of this block unwind to @pad, or call std::terminate (0)
+	     ehspecpad @pad K ID...         list K (from 1) of the landing pad's own dynamic exception specifications (a copy of a
+	                                    callee with one, scripts/pathb-ir-opt.rb): its filter is the pad's -K entry. A pad with
+	                                    lists has no function's ehspec filter at the end of its chain
+	     ehnothrow $sym...              these callees let no exception out: their calls need no call site entry */
+	case Tehtype:
+		if (next() != Tint || tokval.num < 1)
+			err("type id expected");
+		i = tokval.num;
+		if (!curf->ehty)
+			curf->ehty = vnew(0, sizeof curf->ehty[0], PFn);
+		if ((uint)i >= curf->nehty) {
+			vgrow(&curf->ehty, i + 1);
+			for (uint n=curf->nehty; n<=(uint)i; n++)
+				curf->ehty[n] = 0;
+			curf->nehty = i + 1;
+		}
+		t = next();
+		if (t == Tglo)
+			curf->ehty[i] = strf(PFn, "%s", tokval.str);
+		else if (t != Tint || tokval.num != 0)
+			err("typeinfo symbol or 0 expected");
+		curf->ehtab = 1;
+		expect(Tnl);
+		return PIns;
+	case Tehspec:
+		if (!curf->ehspec)
+			curf->ehspec = vnew(0, sizeof curf->ehspec[0], PFn);
+		while (peek() == Tint) {
+			next();
+			if (tokval.num < 1)
+				err("type id expected");
+			vgrow(&curf->ehspec, ++curf->nehspec);
+			curf->ehspec[curf->nehspec-1] = tokval.num;
+		}
+		if (!curf->nehspec)
+			err("type id expected");
+		curf->ehtab = 1;
+		expect(Tnl);
+		return PIns;
+	case Tehspecpad: {
+		int k;
+		struct ehlist *l;
+		if (next() != Tlbl)
+			err("landing pad expected");
+		b = findblk();
+		if (next() != Tint || tokval.num < 1)
+			err("ehspecpad: the list's number (1 or more) expected");
+		k = tokval.num;
+		if (!b->ehspecs)
+			b->ehspecs = vnew(0, sizeof b->ehspecs[0], PFn);
+		if ((uint)k > b->nehspecs) {
+			vgrow(&b->ehspecs, k);
+			for (uint n=b->nehspecs; n<(uint)k; n++)
+				b->ehspecs[n] = (struct ehlist){0};
+			b->nehspecs = k;
+		}
+		l = &b->ehspecs[k-1];
+		if (l->ids)
+			err("@%s: ehspecpad %d given twice", b->name, k);
+		l->ids = vnew(0, sizeof l->ids[0], PFn);
+		while (peek() == Tint) {
+			next();
+			if (tokval.num < 1)
+				err("type id expected");
+			vgrow(&l->ids, ++l->n);
+			l->ids[l->n-1] = tokval.num;
+		}
+		curf->ehtab = 1;
+		expect(Tnl);
+		return PIns;
+	}
+	case Tehnothrow:
+		if (!curf->ehnothrow)
+			curf->ehnothrow = vnew(0, sizeof curf->ehnothrow[0], PFn);
+		while (peek() == Tglo) {
+			next();
+			vgrow(&curf->ehnothrow, ++curf->nehnothrow);
+			curf->ehnothrow[curf->nehnothrow-1] = intern(tokval.str);
+		}
+		expect(Tnl);
+		return PIns;
+	case Tehnoexc:
+		curf->ehnoexc = 1;
+		curf->ehtab = 1;
+		expect(Tnl);
+		return PIns;
+	case Tehpad:
+		if (curb == curf->start)
+			err("the start block cannot be a landing pad");
+		if (next() != Tint || (tokval.num != 0 && tokval.num != 1))
+			err("cleanup flag (0 or 1) expected");
+		curb->ehpad = 1;
+		curb->ehclean = tokval.num;
+		curb->ehmode = EhTerm;   /* a call of the pad (a destructor) that throws calls std::terminate */
+		curb->ehact = vnew(0, sizeof curb->ehact[0], PFn);
+		while (peek() == Tint) {
+			next();
+			if (tokval.num == 0)
+				err("type id or -K (the filter of ehspecpad K) expected");
+			vgrow(&curb->ehact, ++curb->nehact);
+			curb->ehact[curb->nehact-1] = tokval.num;
+		}
+		curf->ehtab = 1;
+		expect(Tnl);
+		return PIns;
+	case Tehunwind:
+		t = next();
+		if (t == Tlbl) {
+			curb->ehlp = findblk();
+			curb->ehmode = EhPad;
+		} else if (t == Tint && tokval.num == 0) {
+			curb->ehlp = 0;
+			curb->ehmode = EhTerm;
+		} else
+			err("landing pad or 0 expected");
+		curf->ehtab = 1;
+		expect(Tnl);
+		return PIns;
 	case Tlbl:
 		b = findblk();
 		if (curb && curb->jmp.type == Jxxx) {
@@ -667,6 +816,33 @@ parseline(PState ps)
 	case Tjmp:
 		curb->jmp.type = Jjmp;
 		goto Jump;
+	case Tjtab:
+		/* jtab %index, @default, @target0, @target1, ...: an index below the count selects its target (nfcxx) */
+		curb->jmp.type = Jjtab;
+		r = parseref();
+		if (req(r, R))
+			err("invalid argument for jtab jump");
+		curb->jmp.arg = r;
+		expect(Tcomma);
+		expect(Tlbl);
+		curb->s1 = findblk();
+		if (curb->s1 == curf->start)
+			err("invalid jump to the start block");
+		while (peek() == Tcomma) {
+			next();
+			expect(Tlbl);
+			b = findblk();
+			if (b == curf->start || b == curb->s1)
+				err("invalid jtab target");
+			for (uint n=0; n<curb->ntab; n++)
+				if (curb->tab[n] == b)
+					err("repeated jtab target");
+			vgrow(&curb->tab, ++curb->ntab);
+			curb->tab[curb->ntab-1] = b;
+		}
+		if (curb->ntab == 0)
+			err("jtab without a table");
+		goto Close;
 	case Tjnz:
 		curb->jmp.type = Jjnz;
 		r = parseref();
@@ -716,7 +892,7 @@ parseline(PState ps)
 		op = Ocall;
 		expect(Tnl);
 		if (k == Kc) {
-			k = Kl;
+			k = Kptr;
 			arg[1] = TYPE(ty);
 		}
 		if (k >= Ksb)
@@ -729,6 +905,8 @@ parseline(PState ps)
 		op = Oload;
 	if (op == Talloc1 || op == Talloc2)
 		op = Oalloc;
+	if (isalloc(op) && k != Kptr)
+		err("alloc result must be of class %c (a pointer)", "wl"[Kptr]);
 	if (op == Ovastart && !curf->vararg)
 		err("cannot use vastart in non-variadic function");
 	if (k >= Ksb)
@@ -860,7 +1038,13 @@ typecheck(Fn *fn)
 		}
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
 			for (n=0; n<2; n++) {
-				k = optab[i->op].argcls[n][i->cls];
+				/* the exception and the selector are pointer
+				 * wide */
+				k = argcls(i, n);
+				if ((i->op == Oehptr || i->op == Oehsel
+				 || i->op == Oarge || i->op == Opare)
+				&& i->cls != Kptr)
+					k = Ke;
 				r = i->arg[n];
 				t = &fn->tmp[r.val];
 				if (k == Ke)
@@ -884,7 +1068,7 @@ typecheck(Fn *fn)
 		r = b->jmp.arg;
 		if (isret(b->jmp.type)) {
 			if (b->jmp.type == Jretc)
-				k = Kl;
+				k = Kptr;
 			else if (b->jmp.type >= Jretsb)
 				k = Kw;
 			else
@@ -922,7 +1106,7 @@ parsefn(Lnk *lnk)
 		if (T.fpr0 <= i && i < T.fpr0 + T.nfpr)
 			newtmp(0, Kd, curf);
 		else
-			newtmp(0, Kl, curf);
+			newtmp(0, Kptr, curf);
 	curf->con[0].type = CBits;
 	curf->con[0].bits.i = 0xdeaddead;  /* UNDEF */
 	curf->con[1].type = CBits;
@@ -952,8 +1136,56 @@ parsefn(Lnk *lnk)
 	curf->nmem = 0;
 	curf->nblk = nblk;
 	curf->rpo = vnew(nblk, sizeof curf->rpo[0], PFn);
-	for (b=curf->start; b; b=b->link)
+	curf->eh_lp = 0;
+	for (b=curf->start; b; b=b->link) {
 		b->dlink = 0; /* was trashed by findblk() */
+		if (strcmp(b->name, "eh.lp") == 0) {
+			if (curf->eh_lp)
+				err("multiple landing pads in @%s", curf->name);
+			curf->eh_lp = b;
+		}
+	}
+	/* the exception tables' landing pads: entered only by the unwinder (no jump reaches one) */
+	curf->ehpads = vnew(0, sizeof curf->ehpads[0], PFn);
+	curf->nehpad = 0;
+	if (curf->ehtab && curf->eh_lp)
+		err("@%s: eh.lp and exception table directives together", curf->name);
+	for (uint n=0; n<curf->nehspec; n++)
+		if ((uint)curf->ehspec[n] >= curf->nehty)
+			err("ehspec: unknown type id %d", curf->ehspec[n]);
+	for (b=curf->start; b; b=b->link) {
+		if (b->nehspecs && !b->ehpad)
+			err("@%s has an ehspecpad list, but is not a landing pad", b->name);
+		for (uint n=0; n<b->nehspecs; n++) {
+			if (!b->ehspecs[n].ids)
+				err("@%s: ehspecpad %u missing (lists are numbered from 1)", b->name, n+1);
+			for (uint t=0; t<b->ehspecs[n].n; t++)
+				if ((uint)b->ehspecs[n].ids[t] >= curf->nehty)
+					err("@%s: ehspecpad: unknown type id %d", b->name, b->ehspecs[n].ids[t]);
+		}
+	}
+	for (b=curf->start; b; b=b->link) {
+		if (b->ehpad) {
+			vgrow(&curf->ehpads, ++curf->nehpad);
+			curf->ehpads[curf->nehpad-1] = b;
+			for (uint n=0; n<b->nehact; n++) {
+				if (b->ehact[n] < 0) {   /* the filter of list -ehact[n] */
+					if ((uint)-b->ehact[n] > b->nehspecs)
+						err("@%s: ehspecpad %d unknown", b->name, -b->ehact[n]);
+				} else if ((uint)b->ehact[n] >= curf->nehty)
+					err("@%s: unknown type id %d", b->name, b->ehact[n]);
+			}
+		}
+		if (b->ehmode == EhPad && !b->ehlp->ehpad)
+			err("@%s unwinds to @%s, which is not a landing pad", b->name, b->ehlp->name);
+	}
+	for (b=curf->start; b; b=b->link) {
+		if ((b->s1 && b->s1->ehpad) || (b->s2 && b->s2->ehpad))
+			err("@%s jumps to a landing pad", b->name);
+		for (uint n=0; n<b->ntab; n++)
+			if (b->tab[n]->ehpad)
+				err("@%s jumps to a landing pad", b->name);
+	}
 	for (i=0; i<BMask+1; ++i)
 		blkh[i] = 0;
 	memset(tmph, 0, tmphcap * sizeof tmph[0]);
@@ -970,7 +1202,8 @@ parsefields(Field *fld, Typ *ty, int t)
 
 	n = 0;
 	sz = 0;
-	al = ty->align;
+	/* an empty struct has no alignment yet (-1): 1 << -1 below is undefined */
+	al = ty->align < 0 ? 0 : ty->align;
 	while (t != Trbrace) {
 		ty1 = 0;
 		switch (t) {
@@ -985,9 +1218,11 @@ parsefields(Field *fld, Typ *ty, int t)
 			type = FTyp;
 			ty1 = &typ[findtyp(ntyp-1)];
 			s = ty1->size;
-			a = ty1->align;
+			a = ty1->align < 0 ? 0 : ty1->align;
 			break;
 		}
+		if (T.align4 && a > 2)
+			a = 2;
 		if (a > al)
 			al = a;
 		a = (1 << a) - 1;
@@ -1123,7 +1358,9 @@ parsedat(void cb(Dat *), Lnk *lnk)
 	if (t == Talign) {
 		if (nextnl() != Tint)
 			err("alignment expected");
-		if (tokval.num <= 0 || tokval.num > CHAR_MAX
+		/* up to 2^29, the largest #[repr(align)] of Rust
+		 * (crossbeam's CachePadded is 128) */
+		if (tokval.num <= 0 || tokval.num > (1 << 29)
 		|| (tokval.num & (tokval.num-1)) != 0)
 			err("invalid alignment");
 		lnk->align = tokval.num;
@@ -1395,6 +1632,7 @@ printfn(Fn *fn, FILE *f)
 				case Oxtest:
 				case Oxdiv:
 				case Oxidiv:
+				case Oxmul:
 					fputc(ktoc[i->cls], f);
 				}
 			if (!req(i->arg[0], R)) {
@@ -1429,6 +1667,14 @@ printfn(Fn *fn, FILE *f)
 			break;
 		case Jhlt:
 			fprintf(f, "\thlt\n");
+			break;
+		case Jjtab:
+			fprintf(f, "\tjtab ");
+			printref(b->jmp.arg, fn, f);
+			fprintf(f, ", @%s", b->s1->name);
+			for (uint n=0; n<b->ntab; n++)
+				fprintf(f, ", @%s", b->tab[n]->name);
+			fprintf(f, "\n");
 			break;
 		case Jjmp:
 			if (b->s1 != b->link)
