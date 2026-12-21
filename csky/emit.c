@@ -71,8 +71,10 @@ movi(char *to, uint32_t v, E *e)
 		fprintf(e->f, "\tmovi %s, %u\n", to, v);
 	else if (!(v & 0xffff))
 		fprintf(e->f, "\tmovih %s, %u\n", to, v >> 16);
-	else	/* a literal: 6 bytes against 8, and shared */
-		fprintf(e->f, "\tlrw %s, %u\n", to, v);
+	else {	/* movih + ori: same 6 bytes as lrw, but no literal-pool load */
+		fprintf(e->f, "\tmovih %s, %u\n", to, v >> 16);
+		fprintf(e->f, "\tori %s, %s, %u\n", to, to, v & 0xffff);
+	}
 }
 
 static void
