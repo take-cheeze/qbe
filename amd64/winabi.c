@@ -166,6 +166,19 @@ static void assign_register_or_stack(RegisterUsage* reg_usage,
   ++reg_usage->num_named_args_passed;
 }
 
+// nfcxx: the type of an __int128 (be/nfcxx_ir.c, ir_abi_note). GCC passes it
+// like a struct of 16 bytes, but returns it in XMM0.
+static bool type_is_int128(Typ* type) {
+  return !type->isdark && type->size == 16 &&
+         strcmp(type->name, "__nfcxx_i128") == 0;
+}
+
+// The allocation of a copy that is passed or returned by address: the callee
+// may rely on an alignment of 16.
+static int copy_alloc(uint size) {
+  return size >= 16 ? Oalloc16 : Oalloc8;
+}
+
 static bool type_is_by_copy(Typ* type) {
   // Note that only these sizes are passed by register, even though e.g. a
   // 5 byte struct would "fit", it still is passed by copy-and-pointer.
@@ -284,9 +297,11 @@ static Ins* lower_call(Fn* func,
   // type of the return. req checks if Refs are equal; `R` is 0.
   bool il_has_struct_return = !req(call_instr->arg[1], R);
   bool is_struct_return = false;
+  bool is_int128_return = false;
   if (il_has_struct_return) {
     Typ* ret_type = &typ[call_instr->arg[1].val];
-    is_struct_return = type_is_by_copy(ret_type);
+    is_int128_return = type_is_int128(ret_type);
+    is_struct_return = !is_int128_return && type_is_by_copy(ret_type);
     if (is_struct_return) {
       assign_register_or_stack(&reg_usage, &ret_arg_class, /*is_float=*/false,
                                /*by_copy=*/true);
@@ -310,7 +325,7 @@ static Ins* lower_call(Fn* func,
       if (arg->align > 4) {
         err("win abi cannot pass alignments > 16");
       }
-      stack_usage += arg->size;
+      stack_usage += 8;   // a whole slot, for a small struct too
     } else if (arg->style == APS_CopyAndPointerOnStack) {
       stack_usage += 8;
     }
@@ -329,7 +344,7 @@ static Ins* lower_call(Fn* func,
     return_pad = alloc(sizeof(ExtraAlloc));
     Ref ret_pad_ref = newtmp("abi.ret_pad", Kl, func);
     return_pad->instr =
-        (Ins){Oalloc8, Kl, ret_pad_ref, {getcon(ret_arg_class.size, func)}};
+        (Ins){copy_alloc(ret_arg_class.size), Kl, ret_pad_ref, {getcon(ret_arg_class.size, func)}};
     return_pad->link = (*pextra_alloc);
     *pextra_alloc = return_pad;
     reg_usage.rax_returned = true;
@@ -342,13 +357,22 @@ static Ins* lower_call(Fn* func,
       // subsequent IL will still be treating the function return as a pointer.
       ExtraAlloc* return_copy = alloc(sizeof(ExtraAlloc));
       return_copy->instr =
-          (Ins){Oalloc8, Kl, call_instr->to, {getcon(8, func)}};
+          (Ins){copy_alloc(ret_arg_class.size), Kl, call_instr->to,
+                {getcon(is_int128_return ? 16 : 8, func)}};
       return_copy->link = (*pextra_alloc);
       *pextra_alloc = return_copy;
-      Ref copy = newtmp("abi.copy", Kl, func);
-      emit(Ostorel, 0, R, copy, call_instr->to);
-      emit(Ocopy, Kl, copy, TMP(RAX), R);
-      reg_usage.rax_returned = true;
+      if (is_int128_return) {
+        Ref copy = newtmp("abi.copy", Kd, func);
+        func->tmp[copy.val].vec = 1;
+        emit(Ovecstore, 0, R, copy, call_instr->to);
+        emit(Ocopy, Kd, copy, TMP(XMM0), R);
+        reg_usage.xmm0_returned = true;
+      } else {
+        Ref copy = newtmp("abi.copy", Kl, func);
+        emit(Ostorel, 0, R, copy, call_instr->to);
+        emit(Ocopy, Kl, copy, TMP(RAX), R);
+        reg_usage.rax_returned = true;
+      }
     } else if (is_integer_type(call_instr->cls)) {
       // Only a basic type returned from the call, integer.
       emit(Ocopy, call_instr->cls, call_instr->to, TMP(RAX), R);
@@ -425,10 +449,10 @@ static Ins* lower_call(Fn* func,
           emit(Oload, arg->cls, smalltmp, instr->arg[1], R);
         } else {
           // Stash the value into the stack slot.
-          emit(Ostorel, 0, R, instr->arg[0], slot);
+          emit(Ostorew + instr->cls, 0, R, instr->arg[0], slot);
         }
         emit(Oadd, Kl, slot, arg_stack_slots, getcon(slot_offset, func));
-        slot_offset += arg->size;
+        slot_offset += 8;
         break;
       }
       case APS_CopyAndPointerInRegister:
@@ -438,7 +462,7 @@ static Ins* lower_call(Fn* func,
         ExtraAlloc* arg_copy = alloc(sizeof(ExtraAlloc));
         Ref copy_ref = newtmp("abi.copy", Kl, func);
         arg_copy->instr =
-            (Ins){Oalloc8, Kl, copy_ref, {getcon(arg->size, func)}};
+            (Ins){copy_alloc(arg->size), Kl, copy_ref, {getcon(arg->size, func)}};
         arg_copy->link = (*pextra_alloc);
         *pextra_alloc = arg_copy;
         emit(Oblit1, 0, R, INT(arg->size), R);
@@ -497,6 +521,15 @@ static void lower_block_return(Fn* func, Blk* block) {
 
   if (jmp_type == Jretc) {
     Typ* type = &typ[func->retty];
+    if (type_is_int128(type)) {
+      Ref copy = newtmp("abi.copy", Kd, func);
+      func->tmp[copy.val].vec = 1;
+      emit(Ocopy, Kd, TMP(XMM0), copy, R);
+      emit(Ovecload, Kd, copy, ret_arg, R);
+      reg_usage.xmm0_returned = true;
+      block->jmp.arg = CALL(register_usage_to_call_arg_value(reg_usage));
+      return;
+    }
     if (type_is_by_copy(type)) {
       assert(rtype(func->retr) == RTmp);
       emit(Ocopy, Kl, TMP(RAX), func->retr, R);
@@ -641,7 +674,8 @@ static RegisterUsage lower_func_parameters(Fn* func) {
   int reg_counter = 0;
   RegisterUsage reg_usage = {0};
   if (func->retty >= 0) {
-    bool by_copy = type_is_by_copy(&typ[func->retty]);
+    bool by_copy = type_is_by_copy(&typ[func->retty]) &&
+                   !type_is_int128(&typ[func->retty]);
     if (by_copy) {
       assign_register_or_stack(&reg_usage, &arg_ret, /*is_float=*/false,
                                by_copy);
@@ -681,10 +715,11 @@ static RegisterUsage lower_func_parameters(Fn* func) {
         if (instr->op == Oparc) {
           arg->ref = newtmp("abi", Kl, func);
           emit(Ostorel, 0, R, arg->ref, instr->to);
-          emit(Ocopy, instr->cls, arg->ref, SLOT(-slot_offset), R);
+          emit(Oload, Kl, arg->ref, SLOT(-slot_offset), R);
           emit(Oalloc8, Kl, instr->to, getcon(arg->size, func), R);
         } else {
-          emit(Ocopy, Kl, instr->to, SLOT(-slot_offset), R);
+          // In the parameter's own class: a float or double goes to an SSE register.
+          emit(Oload, instr->cls, instr->to, SLOT(-slot_offset), R);
         }
         slot_offset += 2;
         break;

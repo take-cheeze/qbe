@@ -843,8 +843,17 @@ emitins(Ins i, E *e)
 				regtoa(i.to.val, SLong));
 			break;
 		}
+		if (T.windows && con->sym.type == SExt) {
+			/* MinGW's indirection: the address from a pointer cell .refptr.SYM, which the
+			 * caller of QBE defines (a COMDAT .rdata section, as gcc's); it reaches a
+			 * symbol of a DLL, and reads as null for an absent weak one */
+			assert(!con->bits.i);
+			fprintf(e->f, "\tmovq .refptr.%s(%%rip), %%%s\n",
+				sym, regtoa(i.to.val, SLong));
+			break;
+		}
 		if (T.windows && con->sym.type != SGlo)
-			die("extern/thread unsupported on amd64_win");
+			die("thread-local symbols unsupported on amd64_win");
 		switch (con->sym.type) {
 		case SThr:
 			/* derive the symbol address from the TCB
