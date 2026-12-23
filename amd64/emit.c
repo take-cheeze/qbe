@@ -11,6 +11,7 @@ struct E {
 	int nclob;
 	uint64_t sav;	/* amd64_win: the callee-saved registers' area just below %rbp, which the slots are below */
 	int tail;	/* the call is emitted as a jump (a tail call, sysv.c tailcallok) */
+	int noflags;	/* the instruction may change the flags: nothing after it reads them (flagsdead) */
 };
 
 /* A tail call's target stays in its register through the epilogue, which restores the callee-saved registers and the
@@ -547,15 +548,36 @@ static bits negmask[4] = {
 	[Kd] = 0x8000000000000000,
 };
 
+/* Whether nothing after i in b reads the flags that i or an instruction before it sets: isel lets a jump, a set or a
+ * cmov use those of an earlier add, sub, and, or, xor, cmp or test, and rega may put copies and swaps between them. */
+static int
+flagsdead(Blk *b, Ins *i)
+{
+	for (i++; i!=&b->ins[b->nins]; i++) {
+		if (isxsel(i->op) || INRANGE(i->op, Oflag, Oflag1))
+			return 0;
+		switch (i->op) {
+		case Oadd: case Osub: case Oand: case Oor: case Oxor:
+		case Oxcmp: case Oxtest: case Ocall:
+			return 1;
+		}
+	}
+	return !INRANGE(b->jmp.type, Jjf, Jjf1);
+}
+
 static void
 emitins(Ins i, E *e)
 {
 	Ref r;
 	int64_t val;
 	int o, t0;
+	int nf;
 	Ins ineg;
 	Con *con;
-	char *sym;
+	char *sym, lea[40];
+
+	nf = e->noflags;
+	e->noflags = 0; /* (not for the instructions that this one is made of) */
 
 	/* the 256-bit vector ops, and the copies of vectors in a function that has them (its slots are 32 bytes) */
 	wideins = (i.op >= Ovecbcasts256 && i.op <= Ovecfled256)
@@ -708,6 +730,40 @@ emitins(Ins i, E *e)
 			break;
 		}
 		goto Table;
+	case Oadd:
+		/* a sum into another register than its first operand is one lea, not a mov and an add, where the flags
+		 * of the add are not used */
+		if (nf && KBASE(i.cls) == 0 && isreg(i.to) && isreg(i.arg[0]) && !req(i.to, i.arg[0])) {
+			if (rtype(i.arg[1]) == RCon) {
+				con = &e->fn->con[i.arg[1].val];
+				val = i.cls == Kw ? (int32_t)con->bits.i : con->bits.i;
+				if (con->type == CBits && val >= INT32_MIN && val <= INT32_MAX) {
+					sprintf(lea, "lea%%k %"PRId64"(%%L0), %%=", val);
+					emitf(lea, &i, e);
+					break;
+				}
+			} else if (isreg(i.arg[1]) && !req(i.to, i.arg[1])) {
+				if (req(i.arg[1], TMP(RSP))) { /* no index */
+					i.arg[1] = i.arg[0];
+					i.arg[0] = TMP(RSP);
+				}
+				if (!req(i.arg[1], TMP(RSP))) {
+					emitf("lea%k (%L0, %L1), %=", &i, e);
+					break;
+				}
+			}
+		}
+		goto Table;
+	case Oxcmp:
+		/* test r, r sets the flags as cmp $0, r does, in a byte less */
+		if (KBASE(i.cls) == 0 && isreg(i.arg[1]) && rtype(i.arg[0]) == RCon) {
+			con = &e->fn->con[i.arg[0].val];
+			if (con->type == CBits && (i.cls == Kw ? (int32_t)con->bits.i : con->bits.i) == 0) {
+				emitf("test%k %1, %1", &i, e);
+				break;
+			}
+		}
+		goto Table;
 	case Osub:
 		/* we have to use the negation trick to handle
 		 * some 3-address subtractions */
@@ -752,6 +808,13 @@ emitins(Ins i, E *e)
 		if (req(i.to, i.arg[0]))
 			break;
 		t0 = rtype(i.arg[0]);
+		if (nf && KBASE(i.cls) == 0 && isreg(i.to) && t0 == RCon) {
+			con = &e->fn->con[i.arg[0].val];
+			if (con->type == CBits && (i.cls == Kw ? (int32_t)con->bits.i : con->bits.i) == 0) {
+				emitf("xorl %W=, %W=", &i, e);
+				break;
+			}
+		}
 		if (i.cls == Kd
 		&& (t0 == RSlot || isreg(i.arg[0]))
 		&& (rtype(i.to) == RSlot || isreg(i.to))) {
@@ -1054,6 +1117,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 				break;
 			if (i->op == Ocall)
 				ehcsbegin(fn, b, i, f);
+			e->noflags = flagsdead(b, i);
 			emitins(*i, e);
 			if (i->op == Ocall)
 				ehcsend(fn, b, i, f);
@@ -1259,6 +1323,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		for (i=b->ins; i!=&b->ins[b->nins]; i++) {
 			if (i->op == Ocall)
 				ehcsbegin(fn, b, i, f);
+			e->noflags = flagsdead(b, i);
 			emitins(*i, e);
 			if (i->op == Ocall)
 				ehcsend(fn, b, i, f);
