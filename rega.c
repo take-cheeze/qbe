@@ -26,6 +26,11 @@ static PMove *pm;      /* parallel move constructed (grows: a block
                         * edge can need thousands of copies) */
 static int npm;        /* size of pm */
 static int loop;       /* current loop level */
+static int *want;      /* the register that a temporary has at the other end
+                        * of an edge of the current block, or -1 */
+static int *wantw;     /* the loop level of that edge */
+static int *wantl;     /* the temporaries that have one */
+static int nwant;
 
 static uint stmov;     /* stats: added moves */
 static uint stblk;     /* stats: added blocks */
@@ -42,6 +47,12 @@ sethint(int t, int r)
 	Tmp *p;
 
 	p = &tmp[phicls(t, tmp)];
+	/* a register that the temporary should avoid (it is live
+	 * across a call) is no hint: the moves around the call cost
+	 * more, and the hint is better the register that the
+	 * temporary has there */
+	if (p->hint.m & BIT(r))
+		return;
 	if (p->hint.r == -1 || p->hint.w > loop) {
 		p->hint.r = r;
 		p->hint.w = loop;
@@ -133,13 +144,15 @@ ralloctry(RMap *m, int t, int try)
 		assert(r != -1);
 		return TMP(r);
 	}
-	r = tmp[t].visit;
+	r = want[t];
+	if (r == -1 || bshas(m->b, r))
+		r = tmp[t].visit;
 	if (r == -1 || bshas(m->b, r))
 		r = *hint(t);
 	/* T.keephint: a register the temporary should avoid (it is
 	 * live across a call) is not worth its hint: the moves around
 	 * each call cost more than the one the hint saves */
-	if (T.keephint && r != -1 && (tmp[phicls(t, tmp)].hint.m & BIT(r))
+	if (T.keephint && r != -1 && r != want[t] && (tmp[phicls(t, tmp)].hint.m & BIT(r))
 	&& freeunhinted(m, t))
 		r = -1;
 	if (r == -1 || bshas(m->b, r)) {
@@ -450,9 +463,13 @@ doblk(Blk *b, RMap *cur)
 		if (rf != -1 && (t = cur->w[rf]) != 0)
 		if (!bshas(cur->b, rf) && *hint(t) == rf
 		&& !(T.keephint && (tmp[phicls(t, tmp)].hint.m & BIT(rf)))
+		&& (want[t] == -1 || want[t] != rfind(cur, t))
 		&& (rt = rfree(cur, t)) != -1) {
+			x = want[t];
+			want[t] = -1;
 			tmp[t].visit = -1;
 			ralloc(cur, t);
+			want[t] = x;
 			assert(bshas(cur->b, rf));
 			emit(Ocopy, tmp[t].cls, TMP(rt), TMP(rf), R);
 			stmov += 1;
@@ -496,6 +513,57 @@ prio2(int t1, int t2)
 	return tmp[t1].cost - tmp[t2].cost;
 }
 
+static void
+setwant(int t, int r, int w)
+{
+	if (r == -1 || t < Tmp0)
+		return;
+	if (want[t] == -1)
+		wantl[nwant++] = t;
+	else if (wantw[t] >= w)
+		return;
+	want[t] = r;
+	wantw[t] = w;
+}
+
+static void
+clrwant(void)
+{
+	while (nwant > 0)
+		want[wantl[--nwant]] = -1;
+}
+
+/* the temporaries live over the edge from b to s want
+ * the registers they have in m, which is the map at the
+ * end of b (atend) or at the beginning of s: a move on
+ * the edge is saved where they get them */
+static void
+edgewant(Blk *b, Blk *s, RMap *m, int atend)
+{
+	Phi *p;
+	BSet *live;
+	uint u;
+	int j, w;
+
+	live = atend ? s->in : b->out;
+	w = b->loop < s->loop ? b->loop : s->loop;
+	for (j=0; j<m->n; j++)
+		if (bshas(live, m->t[j]))
+			setwant(m->t[j], m->r[j], w);
+	for (p=s->phi; p; p=p->link) {
+		if (rtype(p->to) != RTmp)
+			continue;
+		for (u=0; p->blk[u]!=b; u++)
+			assert(u+1 < p->narg);
+		if (rtype(p->arg[u]) != RTmp)
+			continue;
+		if (atend)
+			setwant(p->to.val, rfind(m, p->arg[u].val), w);
+		else
+			setwant(p->arg[u].val, rfind(m, p->to.val), w);
+	}
+}
+
 /* register allocation
  * depends on rpo, phi, cost, (and obviously spill)
  */
@@ -505,6 +573,7 @@ rega(Fn *fn)
 	int j, t, r, x, rl[Tmp0];
 	Blk *b, *b1, *s, **ps, *blist, **blk, **bp;
 	RMap *end, *beg, cur, old, *m;
+	uchar *done;
 	Ins *i;
 	Phi *p;
 	uint u, n;
@@ -525,6 +594,14 @@ rega(Fn *fn)
 	}
 	bsinit(cur.b, fn->ntmp);
 	bsinit(old.b, fn->ntmp);
+
+	want = alloc(fn->ntmp * sizeof want[0]);
+	wantw = alloc(fn->ntmp * sizeof wantw[0]);
+	wantl = alloc(fn->ntmp * sizeof wantl[0]);
+	done = alloc(fn->nblk * sizeof done[0]);
+	nwant = 0;
+	for (t=0; t<fn->ntmp; t++)
+		want[t] = -1;
 
 	loop = INT_MAX;
 	for (t=0; t<fn->ntmp; t++) {
@@ -561,12 +638,21 @@ rega(Fn *fn)
 		}
 		for (r=0; bsiter(b->out, &r) && r<Tmp0; r++)
 			radd(&cur, r, r);
+		for (u=0; u<nsuccslot(b); u++)
+			if ((s=*succslot(b, u)) && done[s->id])
+				edgewant(b, s, &beg[s->id], 0);
 		for (j=0; j<x; j++)
 			ralloctry(&cur, rl[j], 1);
 		for (j=0; j<x; j++)
 			ralloc(&cur, rl[j]);
+		clrwant();
 		rcopy(&end[n], &cur);
+		for (u=0; u<b->npred; u++)
+			if (done[b->pred[u]->id])
+				edgewant(b->pred[u], b, &end[b->pred[u]->id], 1);
 		doblk(b, &cur);
+		clrwant();
+		done[n] = 1;
 		bscopy(b->in, cur.b);
 		for (p=b->phi; p; p=p->link)
 			if (rtype(p->to) == RTmp)
