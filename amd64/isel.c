@@ -776,10 +776,10 @@ selsel(Fn *fn, Blk *b, Ins *i, Num *tn)
 	Other:
 		/* since flags are not tracked in liveness,
 		 * the result of the flag-setting instruction
-		 * has to be marked as live
+		 * has to be marked as live (nfcxx: also when it has
+		 * other uses, as in seljmp)
 		 */
-		if (t->nuse == 1)
-			gencpy = 1;
+		gencpy = 1;
 	}
 	/* generate conditional moves */
 	for (isel1=i; isel0<isel1; --isel1) {
@@ -899,10 +899,11 @@ seljmp(Blk *b, Fn *fn)
 	else {
 		/* since flags are not tracked in liveness,
 		 * the result of the flag-setting instruction
-		 * has to be marked as live
+		 * has to be marked as live (nfcxx: also when it has
+		 * other uses, which may turn out to be dead: a mul
+		 * whose only use is a jnz with one target)
 		 */
-		if (t->nuse == 1)
-			emit(Ocopy, Kw, R, r, R);
+		emit(Ocopy, Kw, R, r, R);
 		b->jmp.type = Jjf + Cine;
 	}
 }

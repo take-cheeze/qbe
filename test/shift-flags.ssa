@@ -35,8 +35,24 @@ export function w $byzero(w %x) {
 	ret 2
 }
 
+export function w $deaduse(w %x, l %p) {
+@start
+	%y =w shl %x, 20
+	jnz %y, @some, @none
+@some
+	storew 1, %p
+@none
+	%z =w mul %y, %x
+	jnz %z, @end, @end1
+@end
+@end1
+	%v =w loadw %p
+	ret %v
+}
+
 # >>> driver
 # extern int jump(int, int), byzero(int);
+# extern int deaduse(int, int *);
 # extern long sel(int, int);
 # int main(void) {
 # 	if (jump(128, 0) != 1 || jump(0, 0) != 2 || jump(128, 8) != 2 || jump(128, 7) != 1)
@@ -45,6 +61,9 @@ export function w $byzero(w %x) {
 # 		return 2;
 # 	if (byzero(5) != 1 || byzero(0) != 2)
 # 		return 3;
+# 	int m = 0;
+# 	if (deaduse(4096, &m) != 0 || deaduse(1, &m) != 1)
+# 		return 4;
 # 	return 0;
 # }
 # <<<
