@@ -642,11 +642,28 @@ flagsink(Blk *b, Ref r)
 	end[-1] = tmp;
 }
 
+/* nfcxx: a shift by a count of zero leaves the flags as they were: only one by a constant that is not zero has
+ * those of its result */
+static int
+shift0(Ins *i, Fn *fn)
+{
+	Ref r;
+
+	if (i->op != Oshl && i->op != Oshr && i->op != Osar)
+		return 0;
+	r = i->arg[1];
+	if (rtype(r) != RCon || fn->con[r.val].type != CBits)
+		return 1;
+	return (fn->con[r.val].bits.i & (KWIDE(i->cls) ? 63 : 31)) == 0;
+}
+
 static Ins *
-flagi(Ins *i0, Ins *i)
+flagi(Ins *i0, Ins *i, Fn *fn)
 {
 	while (i>i0) {
 		i--;
+		if (shift0(i, fn))
+			return 0;
 		if (amd64_op[i->op].zflag)
 			return i;
 		if (amd64_op[i->op].lflag)
@@ -707,7 +724,7 @@ selsel(Fn *fn, Blk *b, Ins *i, Num *tn)
 	r = isel0->arg[0];
 	assert(rtype(r) == RTmp);
 	t = &fn->tmp[r.val];
-	fi = flagi(b->ins, isel0);
+	fi = flagi(b->ins, isel0, fn);
 	/* the instruction next to the select may set the flags without defining the condition (an arm's sub): then the
 	 * condition's own compare is the one to regenerate */
 	if ((!fi || !req(fi->to, r)) && t->nuse == 1) {
@@ -850,7 +867,7 @@ seljmp(Blk *b, Fn *fn)
 	}
 	if (t->nuse == 1)
 		flagsink(b, r);
-	fi = flagi(b->ins, &b->ins[b->nins]);
+	fi = flagi(b->ins, &b->ins[b->nins], fn);
 	if (!wflagi(fi, r, &k, &c)) {
 		selcmp((Ref[2]){r, CON_Z}, Kw, 0, fn);
 		b->jmp.type = Jjf + Cine;

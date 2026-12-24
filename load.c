@@ -132,6 +132,8 @@ load(Slice sl, bits msk, Loc *l)
 		cls = sl.cls;
 	else
 		cls = sl.sz > 4 ? Kl : Kw;
+	if (KBASE(cls) == 1)   /* nfcxx: a single is loaded as one: there is no loaduw of class s */
+		ld = Oload;
 	r = sl.ref;
 	/* sl.ref might not be live here,
 	 * but its alias base ref will be
