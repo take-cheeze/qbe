@@ -41,17 +41,43 @@ bitwidth(uint64_t v)
 	return n+v;
 }
 
+/* nfcxx: the phis marked by a query, with the marks
+ * they had. A mark says that the phi's width is being
+ * assumed, so it is only good while that assumption
+ * stands: when an operand of an 'and' fails, the marks
+ * made for it are undone before the other one is tried */
+static struct Mark {
+	Phi *p;
+	uint old;
+} *mark;
+static uint nmark;
+
+static void
+setmark(Phi *p, uint w)
+{
+	if (!mark)
+		mark = vnew(0, sizeof *mark, PHeap);
+	vgrow(&mark, ++nmark);
+	mark[nmark-1] = (struct Mark){p, p->visit};
+	p->visit = w;
+}
+
+static void
+unmark(uint n)
+{
+	while (nmark > n) {
+		nmark--;
+		mark[nmark].p->visit = mark[nmark].old;
+	}
+}
+
 static int
 visit(Fn *fn, Ref r, int w, int f(Fn *, Ref, int))
 {
-	Blk *b;
-	Phi *p;
 	int ret;
 
 	ret = f(fn, r, w);
-	for (b=fn->start; b; b=b->link)
-		for (p=b->phi; p; p=p->link)
-			p->visit = 0;
+	unmark(0);
 	return ret;
 }
 
@@ -80,7 +106,7 @@ uwl(Fn *fn, Ref r, int w)
 			 * Phi.to is set to R */
 			if (p->visit || req(p->to, R))
 				continue;
-			p->visit = 1;
+			setmark(p, 1);
 			if (uwl(fn, p->to, w))
 				continue;
 			break;
@@ -160,7 +186,7 @@ dwl(Fn *fn, Ref r, int w)
 		assert(p);
 		if (p->visit && p->visit <= w)
 			return 1;
-		p->visit = w;
+		setmark(p, w);
 		for (n=0; n<p->narg; n++)
 			if (!dwl(fn, p->arg[n], w))
 				return 0;
@@ -187,10 +213,11 @@ dwl(Fn *fn, Ref r, int w)
 	if (iscmp(i->op, &x, &x))
 		return w >= 1;
 	if (i->op == Oand) {
-		if (dwl(fn, i->arg[0], w)
-		|| dwl(fn, i->arg[1], w))
+		n = nmark;
+		if (dwl(fn, i->arg[0], w))
 			return 1;
-		return 0;
+		unmark(n);
+		return dwl(fn, i->arg[1], w);
 	}
 	if (i->op == Oor || i->op == Oxor) {
 		if (dwl(fn, i->arg[0], w)
