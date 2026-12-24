@@ -386,6 +386,38 @@ emitjtabs(Fn *fn, uint id0, E *e, int intext)
 
 static void emitins(Ins, E *);
 
+/* nfcxx: exchanges two spilled temporaries. There is no
+ * xchg of two memory operands, and the one register that
+ * is free is xmm15: it takes 8 bytes of one slot in its
+ * low half and 8 of the other in its high half. A slot of
+ * class d has 16 bytes, or 32, which may hold a vector. */
+static void
+swapslots(Ref r0, Ref r1, int k, E *e)
+{
+	char *fp;
+	int s0, s1, n;
+
+	fp = e->fp == RSP ? "rsp" : "rbp";
+	s0 = slot(r0, e);
+	s1 = slot(r1, e);
+	if (!KWIDE(k)) {
+		fprintf(e->f, "\tmovss %d(%%%s), %%xmm15\n", s0, fp);
+		fprintf(e->f, "\tmovhps %d(%%%s), %%xmm15\n", s1, fp);
+		fprintf(e->f, "\tmovss %%xmm15, %d(%%%s)\n", s1, fp);
+		fprintf(e->f, "\tpsrldq $8, %%xmm15\n");
+		fprintf(e->f, "\tmovss %%xmm15, %d(%%%s)\n", s0, fp);
+		return;
+	}
+	for (n = k == Kl ? 8 : e->fn->widevec ? 32 : 16; n>0; n-=8) {
+		fprintf(e->f, "\tmovsd %d(%%%s), %%xmm15\n", s0, fp);
+		fprintf(e->f, "\tmovhps %d(%%%s), %%xmm15\n", s1, fp);
+		fprintf(e->f, "\tmovlps %%xmm15, %d(%%%s)\n", s1, fp);
+		fprintf(e->f, "\tmovhps %%xmm15, %d(%%%s)\n", s0, fp);
+		s0 += 8;
+		s1 += 8;
+	}
+}
+
 static void
 emitcopy(Ref r1, Ref r2, int k, E *e)
 {
@@ -996,6 +1028,10 @@ emitins(Ins i, E *e)
 			emitcopy(i.to, TMP(RSP), Kl, e);
 		break;
 	case Oswap:
+		if (rtype(i.arg[0]) == RSlot && rtype(i.arg[1]) == RSlot) {
+			swapslots(i.arg[0], i.arg[1], i.cls, e);
+			break;
+		}
 		if (KBASE(i.cls) == 0)
 			goto Table;
 		/* for floats, there is no swap instruction
