@@ -112,6 +112,33 @@ refindex(int t, Fn *fn)
 	return newtmp(fn->tmp[t].name, fn->tmp[t].cls, fn);
 }
 
+/* where the code names a temporary that phiins() looks at: an
+ * instruction, or the jump of the block (ins is 0) */
+typedef struct Occ Occ;
+struct Occ {
+	Blk *b;
+	Ins *ins;
+};
+
+/* the temporaries i names that have want[] set, each one once */
+static int
+insoccs(Ins *i, uchar *want, int *t)
+{
+	Ref r[3];
+	int k, n;
+
+	r[0] = i->arg[0];
+	r[1] = i->arg[1];
+	r[2] = i->to;
+	n = 0;
+	for (k=0; k<3; k++)
+		if (rtype(r[k]) == RTmp && want[r[k].val])
+		if (n < 1 || t[0] != (int)r[k].val)
+		if (n < 2 || t[1] != (int)r[k].val)
+			t[n++] = r[k].val;
+	return n;
+}
+
 static void
 phiins(Fn *fn)
 {
@@ -121,15 +148,15 @@ phiins(Fn *fn)
 	Phi *p;
 	Use *use;
 	Ref r;
-	int t, nt, ok;
-	uint n, defb;
+	Occ *occ, *o, *oe;
+	uchar *want;
+	int t, nt, ok, m, ts[3];
+	uint n, defb, *end;
 	short k;
 
-	bsinit(u, fn->nblk);
-	bsinit(defs, fn->nblk);
-	blist = emalloc(fn->nblk * sizeof blist[0]);
-	be = &blist[fn->nblk];
 	nt = fn->ntmp;
+	want = emalloc(nt);
+	n = 0;
 	for (t=Tmp0; t<nt; t++) {
 		fn->tmp[t].visit = 0;
 		if (fn->tmp[t].phi != 0)
@@ -143,35 +170,75 @@ phiins(Fn *fn)
 			if (ok || defb == fn->start->id)
 				continue;
 		}
+		want[t] = 1;
+	}
+	/* The places of each temporary in the order of the code, so
+	 * that the function is not read again for each of them: first
+	 * their number, then (end) where those of t end in occ. */
+	end = emalloc((nt + 1) * sizeof end[0]);
+	for (b=fn->start; b; b=b->link) {
+		b->visit = 0;
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			for (m=insoccs(i, want, ts); m--;)
+				end[ts[m]+1]++;
+		if (rtype(b->jmp.arg) == RTmp && want[b->jmp.arg.val])
+			end[b->jmp.arg.val+1]++;
+	}
+	for (t=0; t<nt; t++)
+		end[t+1] += end[t];
+	occ = emalloc((end[nt] + 1) * sizeof occ[0]);
+	for (b=fn->start; b; b=b->link) {
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			for (m=insoccs(i, want, ts); m--;)
+				occ[end[ts[m]]++] = (Occ){b, i};
+		if (rtype(b->jmp.arg) == RTmp && want[b->jmp.arg.val])
+			occ[end[b->jmp.arg.val]++] = (Occ){b, 0};
+	}
+	bsinit(u, fn->nblk);
+	bsinit(defs, fn->nblk);
+	blist = emalloc(fn->nblk * sizeof blist[0]);
+	be = &blist[fn->nblk];
+	oe = occ;
+	for (t=Tmp0; t<nt; t++) {
+		if (!want[t])
+			continue;
 		bszero(u);
 		k = Kx;
 		bp = be;
-		for (b=fn->start; b; b=b->link) {
-			b->visit = 0;
-			r = R;
-			for (i=b->ins; i<&b->ins[b->nins]; i++) {
-				if (!req(r, R)) {
-					if (req(i->arg[0], TMP(t)))
-						i->arg[0] = r;
-					if (req(i->arg[1], TMP(t)))
-						i->arg[1] = r;
-				}
-				if (req(i->to, TMP(t))) {
-					if (!bshas(b->out, t)) {
-						r = refindex(t, fn);
-						i->to = r;
-					} else {
-						if (!bshas(u, b->id)) {
-							bsset(u, b->id);
-							*--bp = b;
-						}
-						if (clsmerge(&k, i->cls))
-							die("invalid input");
+		b = 0;
+		r = R;
+		o = oe;
+		oe = &occ[end[t]];
+		for (; o<oe; o++) {
+			if (o->b != b) {
+				b = o->b;
+				r = R;
+			}
+			i = o->ins;
+			if (!i) {
+				if (!req(r, R))
+					b->jmp.arg = r;
+				continue;
+			}
+			if (!req(r, R)) {
+				if (req(i->arg[0], TMP(t)))
+					i->arg[0] = r;
+				if (req(i->arg[1], TMP(t)))
+					i->arg[1] = r;
+			}
+			if (req(i->to, TMP(t))) {
+				if (!bshas(b->out, t)) {
+					r = refindex(t, fn);
+					i->to = r;
+				} else {
+					if (!bshas(u, b->id)) {
+						bsset(u, b->id);
+						*--bp = b;
 					}
+					if (clsmerge(&k, i->cls))
+						die("invalid input");
 				}
 			}
-			if (!req(r, R) && req(b->jmp.arg, TMP(t)))
-				b->jmp.arg = r;
 		}
 		bscopy(defs, u);
 		while (bp != be) {
@@ -180,7 +247,9 @@ phiins(Fn *fn)
 			bsclr(u, b->id);
 			for (n=0; n<b->nfron; n++) {
 				a = b->fron[n];
-				if (a->visit++ == 0)
+				if (a->visit == (uint)t)
+					continue;
+				a->visit = t;
 				if (bshas(a->in, t)) {
 					p = alloc(sizeof *p);
 					p->cls = k;
@@ -198,7 +267,12 @@ phiins(Fn *fn)
 			}
 		}
 	}
+	for (b=fn->start; b; b=b->link)
+		b->visit = 0;
 	free(blist);
+	free(occ);
+	free(end);
+	free(want);
 }
 
 typedef struct Name Name;

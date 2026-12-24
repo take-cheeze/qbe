@@ -53,19 +53,24 @@ filllive(Fn *f)
 {
 	Blk *b;
 	Ins *i;
-	int k, t, m[2], n, chg, nlv[2];
-	BSet u[1], v[1];
+	int k, t, m[2], n, chg, first, nlv[2];
+	BSet u[1], v[1], fp[1];
 	Mem *ma;
 
 	bsinit(u, f->ntmp);
 	bsinit(v, f->ntmp);
+	bsinit(fp, f->ntmp); /* the temporaries in floating-point registers */
+	for (t=0; t<f->ntmp; t++)
+		if (KBASE(f->tmp[t].cls) == 1)
+			bsset(fp, t);
 	for (b=f->start; b; b=b->link) {
 		bsinit(b->in, f->ntmp);
 		bsinit(b->out, f->ntmp);
 		bsinit(b->gen, f->ntmp);
 	}
-	chg = 1;
+	first = 1;
 Again:
+	chg = 0;
 	for (n=f->nblk-1; n>=0; n--) {
 		b = f->rpo[n];
 
@@ -93,13 +98,18 @@ Again:
 			v->t[0] &= T.rglob;
 			bsunion(b->out, v);
 		}
-		chg |= !bsequal(b->out, u);
+		/* the rest depends only on what is live out */
+		if (!first && bsequal(b->out, u))
+			continue;
+		chg = 1;
 
-		memset(nlv, 0, sizeof nlv);
 		b->out->t[0] |= T.rglob;
 		bscopy(b->in, b->out);
-		for (t=0; bsiter(b->in, &t); t++)
-			nlv[KBASE(f->tmp[t].cls)]++;
+		bscopy(v, b->in);
+		nlv[0] = bscount(v);
+		bsinter(v, fp);
+		nlv[1] = bscount(v);
+		nlv[0] -= nlv[1];
 		if (rtype(b->jmp.arg) == RCall) {
 			/* a returning block with a call that unwinds to a
 			 * landing pad also has the pad's values live out */
@@ -154,10 +164,9 @@ Again:
 					b->nlive[k] = nlv[k];
 		}
 	}
-	if (chg) {
-		chg = 0;
+	first = 0;
+	if (chg)
 		goto Again;
-	}
 
 	if (debug['L']) {
 		fprintf(stderr, "\n> Liveness analysis:\n");

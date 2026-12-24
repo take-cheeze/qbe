@@ -1153,6 +1153,7 @@ amd64_isel(Fn *fn)
 	/* process basic blocks */
 	n = fn->ntmp;
 	num = emalloc(n * sizeof num[0]);
+	uint *def = vnew(0, sizeof def[0], PFn);
 	for (b=fn->start; b; b=b->link) {
 		curi = &insb[NIns];
 		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)
@@ -1161,8 +1162,14 @@ amd64_isel(Fn *fn)
 					assert(a+1 < p->narg);
 				fixarg(&p->arg[a], p->cls, 0, fn);
 			}
-		memset(num, 0, n * sizeof num[0]);
 		anumber(num, b, fn->con);
+		/* what to forget after the block (selection may clear
+		 * an i->to); refn() has the others' number, always 2 */
+		uint ndef = 0;
+		vgrow(&def, b->nins);
+		for (i=b->ins; i<&b->ins[b->nins]; i++)
+			if (rtype(i->to) == RTmp)
+				def[ndef++] = i->to.val;
 		seljmp(b, fn);
 		for (i=&b->ins[b->nins]; i!=b->ins;) {
 			--i;
@@ -1175,6 +1182,8 @@ amd64_isel(Fn *fn)
 				sel(*i, num, fn);
 		}
 		idup(b, curi, &insb[NIns]-curi);
+		while (ndef--)
+			num[def[ndef]] = (Num){0};
 	}
 	free(num);
 

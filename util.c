@@ -718,6 +718,9 @@ popcnt(bits b)
 inline static int
 firstbit(bits b)
 {
+#ifdef __GNUC__
+	return __builtin_ctzll(b);
+#else
 	int n;
 
 	n = 0;
@@ -739,6 +742,7 @@ firstbit(bits b)
 	}
 	n += (char[16]){4,0,1,0,2,0,1,0,3,0,1,0,2,0,1,0}[b & 0xf];
 	return n;
+#endif
 }
 
 uint

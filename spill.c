@@ -102,6 +102,8 @@ static int slot4; /* next slot of 4 bytes */
 static int slot8; /* ditto, 8 bytes */
 static int wideslot; /* the function has 256-bit vectors: a Kd slot is 32 bytes */
 static BSet mask[2][1]; /* class masks */
+static BSet fprs[1]; /* limit2()'s */
+static BSet pmin[1]; /* dopm()'s */
 
 static int
 tcmp0(const void *pa, const void *pb)
@@ -212,15 +214,18 @@ limit(BSet *b, int k, BSet *f)
 static void
 limit2(BSet *b1, int k1, int k2, BSet *f)
 {
-	BSet b2[1];
+	int n;
 
-	bsinit(b2, ntmp); /* todo, free those */
-	bscopy(b2, b1);
+	/* no class can be over its limit */
+	n = bscount(b1);
+	if (n <= T.ngpr - k1 && n <= T.nfpr - k2)
+		return;
+	bscopy(fprs, b1);
 	bsinter(b1, mask[0]);
-	bsinter(b2, mask[1]);
+	bsinter(fprs, mask[1]);
 	limit(b1, T.ngpr - k1, f);
-	limit(b2, T.nfpr - k2, f);
-	bsunion(b1, b2);
+	limit(fprs, T.nfpr - k2, f);
+	bsunion(b1, fprs);
 }
 
 static void
@@ -287,11 +292,11 @@ static Ins *
 dopm(Blk *b, Ins *i, BSet *v)
 {
 	int n, t;
-	BSet u[1];
+	BSet *u;
 	Ins *i1;
 	bits r;
 
-	bsinit(u, ntmp); /* todo, free those */
+	u = pmin;
 	/* consecutive copies from
 	 * registers need to be handled
 	 * as one large instruction
@@ -381,6 +386,8 @@ spill(Fn *fn)
 	bsinit(w, ntmp);
 	bsinit(mask[0], ntmp);
 	bsinit(mask[1], ntmp);
+	bsinit(fprs, ntmp);
+	bsinit(pmin, ntmp);
 	locs = fn->slot;
 	slot4 = 0;
 	slot8 = 0;
