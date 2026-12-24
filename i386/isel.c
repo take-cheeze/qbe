@@ -348,10 +348,10 @@ seljmp(Blk *b, Fn *fn)
 	else {
 		/* since flags are not tracked in liveness,
 		 * the result of the flag-setting instruction
-		 * has to be marked as live
+		 * has to be marked as live (nfcxx: also when it has
+		 * other uses, which may turn out to be dead)
 		 */
-		if (t->nuse == 1)
-			emit(Ocopy, Kw, R, r, R);
+		emit(Ocopy, Kw, R, r, R);
 		b->jmp.type = Jjf + Cine;
 	}
 }

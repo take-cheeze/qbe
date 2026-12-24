@@ -460,6 +460,13 @@ emitins(Ins i, E *e)
 		break;
 	case Onop:
 		break;
+	case Oswap:
+		/* nfcxx: there is no xchg of two memory operands */
+		if (rtype(i.arg[0]) == RSlot && rtype(i.arg[1]) == RSlot) {
+			emitf("pushl %0\n\tpushl %1\n\tpopl %0\n\tpopl %1", &i, e);
+			break;
+		}
+		goto Table;
 	case Ostoreb:
 		if (rtype(i.arg[0]) == RTmp && !hasbyte(i.arg[0].val)) {
 			emitstoreb(&i, e);
