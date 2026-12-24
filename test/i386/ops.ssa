@@ -32,6 +32,19 @@ export function w $shifts(w %a, w %n) {
 	ret %r
 }
 
+# a shift by zero leaves the flags of what is before it
+export function w $shift0(w %a, w %b, w %n) {
+@start
+	%d =w sub %a, %b
+	%x =w shl %a, %n
+	jnz %x, @y, @z
+@y
+	%d =w add %d, 1
+	ret %d
+@z
+	ret 0
+}
+
 export function w $cmps(w %a, w %b) {
 @start
 	%c0 =w ceqw %a, %b
@@ -231,7 +244,7 @@ export function w $indirect(w %f, w %x) {
 
 # >>> driver
 # #include "rt.h"
-# int arith(int, int); int shifts(int, int); int cmps(int, int);
+# int arith(int, int); int shift0(int, int, int); int shifts(int, int); int cmps(int, int);
 # int bytes(char *, int, int, int, int, int, int, int);
 # int pressure(int); int loop(int *, int); int global(int);
 # int indirect(int (*)(int), int); int ident(int); extern int tab[4];
@@ -261,6 +274,7 @@ export function w $indirect(w %f, w %x) {
 # 	static int ab[][2] = {{7, 3}, {-7, 3}, {100, -9}, {-1, 1}, {0x7fffffff, 2}, {-100, -7}};
 # 	static int args[][7] = {{1, 2, 3, 4, 5, 6, 7}, {127, 255, -1, -129, 0x17f, 0xfffe, 0x8000}, {-2, 300, 200, 100, -300, 65535, -65536}};
 # 	char buf[8], cb[8]; int i, j, arr[5] = {1, 0x10002, -3, 0x7fff8000, 5};
+# 	EQ("shift0", shift0(8, 8, 0), 1); EQ("shift0", shift0(0, 8, 0), 0);
 # 	for (i = 0; i < 6; i++) {
 # 		EQ("arith", arith(ab[i][0], ab[i][1]), c_arith(ab[i][0], ab[i][1]));
 # 		EQ("cmps", cmps(ab[i][0], ab[i][1]), c_cmps(ab[i][0], ab[i][1]));
